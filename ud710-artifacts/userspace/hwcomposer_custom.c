@@ -512,7 +512,15 @@ static int32_t hwc2_get_display_attribute(hwc2_device_t* device,
             *outValue = (int32_t)(HWC2_PANEL_DPI * 1000.0f); /* dpi * 1000 */
             break;
         default:
-            return HWC2_ERROR_BAD_PARAMETER;
+            /* Be permissive: an error here leaves SurfaceFlinger with an
+             * uninitialised attribute, which is far worse than a zero. */
+            *outValue = 0;
+            break;
+    }
+    if (attribute == HWC2_ATTRIBUTE_VSYNC_PERIOD ||
+        attribute == HWC2_ATTRIBUTE_WIDTH || attribute == HWC2_ATTRIBUTE_HEIGHT) {
+        LOGI("getDisplayAttribute(cfg=%llu attr=%d) = %d",
+             (unsigned long long)config, attribute, *outValue);
     }
     return HWC2_ERROR_NONE;
 }
@@ -705,34 +713,36 @@ static int32_t hwc2_present_display(hwc2_device_t* device,
 /* ------------------------------------------------------------------ */
 /* 21  registerCallback                                              */
 /* ------------------------------------------------------------------ */
-/* Report the hotplug from a helper thread, but block registerCallback() until
- * the notification has actually been delivered.
+/* Hotplug delivery semantics.
  *
- * Two constraints pull in opposite directions:
- *  - SurfaceFlinger aborts if no hotplug arrives by the time registerCallback()
- *    returns, so delivery must complete before we return.
- *  - SurfaceFlinger crashes if the callback re-enters it on the *same* thread
- *    while its HWComposer object is still half built (FramebufferSurface ctor,
- *    fault addr 0xc).
+ * Measured on this device (logcat, 08:12:37.767): SurfaceFlinger registers its
+ * callbacks and then calls HWComposer::isConnected(0) *in the same
+ * millisecond*.  A vendor HWC calls the hotplug callback synchronously from
+ * inside registerCallback(), so by the time registerCallback() returns the
+ * display is already in the composer's table.  We used to defer the callback by
+ * 20 ms, which lost that race every single boot:
  *
- * Delivering from another thread while the main thread stays blocked inside
- * registerCallback() satisfies both: the callback lands on a different SF
- * thread, and it has finished before we return. */
+ *   37.767 registerCallback(2) fn=0x7b78990ef8
+ *   37.767 E HWComposer: isConnected failed for display 0: Invalid display
+ *   37.767 F libc: Fatal signal 11 ... DisplayDevice::makeCurrent()+16
+ *   37.787 hwc2custom: hotplug: report #1 display 0 connected   <- 20 ms late
+ *
+ * So: deliver inline, synchronously, before returning.  The repeats below are
+ * only a safety net for the case where SF drops the notification (e.g. it is
+ * torn down mid-init); duplicate "connected" events are idempotent.
+ */
 static pthread_mutex_t g_hp_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_hp_cond = PTHREAD_COND_INITIALIZER;
 static int g_hp_done;
 
 static void* hwc2_hotplug_thread(void* arg) {
     UNUSED(arg);
-    /* SurfaceFlinger needs the notification before init() finishes, but must
-     * not receive it re-entrantly.  Send it a few times from this worker so we
-     * neither crash it nor lose the race. */
     int i;
-    static const useconds_t gaps[3] = {20000, 150000, 400000};
-    for (i = 0; i < 3; i++) {
+    static const useconds_t gaps[2] = {300000, 800000};
+    for (i = 0; i < 2; i++) {
         usleep(gaps[i]);
         if (g_dev.hotplug_fn != NULL) {
-            LOGI("hotplug: report #%d display 0 connected", i + 1);
+            LOGI("hotplug: resend #%d display 0 connected", i + 1);
             g_dev.hotplug_fn(g_dev.hotplug_data, HWC2_PRIMARY_DISPLAY,
                              HWC2_CONNECTION_CONNECTED);
         }
@@ -754,21 +764,29 @@ static int32_t hwc2_register_callback(hwc2_device_t* device,
         case HWC2_CALLBACK_HOTPLUG:
             g_dev.hotplug_data = callbackData;
             g_dev.hotplug_fn = (HWC2_PFN_HOTPLUG)pointer;
-            /* Deliver from a worker thread, but do not return until it has
-             * been delivered -- see hwc2_hotplug_thread() for why. */
             if (g_dev.hotplug_fn != NULL && g_dev.connected) {
-                pthread_t th;
-                pthread_attr_t attr;
-                struct timespec ts;
-                g_hp_done = 0;
-                pthread_attr_init(&attr);
-                pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-                if (pthread_create(&th, &attr, hwc2_hotplug_thread, NULL) == 0) {
-                    LOGI("hotplug: dispatched async (no wait)");
-                } else {
-                    LOGE("hotplug: thread create failed");
+                /* Synchronous, before we return: this is what a vendor HWC does
+                 * and what HWComposer::isConnected() depends on -- see the
+                 * comment above hwc2_hotplug_thread(). */
+                LOGI("hotplug: SYNC deliver in registerCallback (display 0 connected)");
+                g_dev.hotplug_fn(g_dev.hotplug_data, HWC2_PRIMARY_DISPLAY,
+                                 HWC2_CONNECTION_CONNECTED);
+                LOGI("hotplug: SYNC deliver returned");
+                /* Safety net only; duplicates are idempotent. */
+                {
+                    pthread_t th;
+                    pthread_attr_t attr;
+                    g_hp_done = 0;
+                    pthread_attr_init(&attr);
+                    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                    if (pthread_create(&th, &attr, hwc2_hotplug_thread, NULL) == 0) {
+                        LOGI("hotplug: resend worker armed (300/800 ms)");
+                    }
+                    pthread_attr_destroy(&attr);
                 }
-                pthread_attr_destroy(&attr);
+            } else {
+                LOGI("hotplug: registered but not delivering (fn=%p connected=%d)",
+                     (void*)g_dev.hotplug_fn, g_dev.connected);
             }
             break;
         case HWC2_CALLBACK_REFRESH:
