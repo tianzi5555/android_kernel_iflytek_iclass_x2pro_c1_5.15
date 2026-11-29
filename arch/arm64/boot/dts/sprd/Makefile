@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: GPL-2.0
+
+# ROC1 has individual base trees for each silicon and FPGA board.
+roc1-boards := ud710-3h10 ud710-3h10u ud710-5h10 ud710-2h10 \
+	ud710-10h10 ud710-2c11 ud710-7h10 ud710-20c11 ud710-2h10u \
+	ud710-9h10u ud710-2c10 ud710-20c10 ud710-haps ud710-haps-bkd \
+	ud710-orca-haps
+
+ifeq ($(BSP_BUILD_FAMILY),roc1)
+dtb-$(CONFIG_ARCH_SPRD) += $(addsuffix .dtb,$(roc1-boards))
+dtb-$(CONFIG_ARCH_SPRD) += $(addsuffix -overlay.dtbo,$(roc1-boards))
+else ifneq ($(BSP_BUILD_DT_OVERLAY),y)
+dtb-$(CONFIG_ARCH_SPRD) += $(addsuffix .dtb,$(roc1-boards))
+dtb-$(CONFIG_ARCH_SPRD) += $(addsuffix -overlay.dtbo,$(roc1-boards))
+endif
+
+# Symbols are also needed when a board DTB is built as an explicit target.
+$(foreach board,$(roc1-boards),$(eval DTC_FLAGS_$(board) += -@))
+$(foreach board,$(roc1-boards),$(eval $(board)-overlay.dtbo-base := $(board).dtb))
+
+ifeq ($(BSP_BUILD_DT_OVERLAY),y)
+
+ifeq ($(BSP_BUILD_ANDROID_OS),y)
+
+ifeq ($(BSP_BUILD_FAMILY),sharkl3)
+
+dtb-$(CONFIG_ARCH_SPRD) += sp9863a-1h10-overlay.dtbo
+dtb-$(CONFIG_ARCH_SPRD) += sp9863a-1h10-go-overlay.dtbo
+
+sp9863a-1h10-overlay.dtbo-base := sp9863a-base.dtb
+sp9863a-1h10-go-overlay.dtbo-base := sp9863a-base.dtb
+endif
+
+ifeq ($(BSP_BUILD_FAMILY),sharkl5Pro)
+
+dtb-$(CONFIG_ARCH_SPRD) += ums512-1h10-overlay.dtbo
+dtb-$(CONFIG_ARCH_SPRD) += ums512-1h10-go-overlay.dtbo
+
+ums512-1h10-overlay.dtbo-base := ums512-base.dtb
+ums512-1h10-go-overlay.dtbo-base := ums512-base.dtb
+endif
+
+ifeq ($(BSP_BUILD_FAMILY),sharkl5)
+
+dtb-$(CONFIG_ARCH_SPRD) += ums312-2h10-overlay.dtbo
+dtb-$(CONFIG_ARCH_SPRD) += ums312-2h10-go-overlay.dtbo
+
+ums312-2h10-overlay.dtbo-base := ums312-base.dtb
+ums312-2h10-go-overlay.dtbo-base := ums312-base.dtb
+endif
+
+ifeq ($(BSP_BUILD_FAMILY),qogirl6)
+dtb-$(CONFIG_ARCH_SPRD) += \
+	ums9230-1h10-overlay.dtbo \
+	ums9230-1h10_go-overlay.dtbo \
+	ums9230-4h10-overlay.dtbo \
+	ums9230-4h10-go-overlay.dtbo \
+	ums9230-6h10-overlay.dtbo \
+	ums9230-6h10-umb9230s-overlay.dtbo \
+	ums9230-6h10-customer-overlay.dtbo \
+	ums9230-6h10-go-overlay.dtbo \
+	ums9230-14c10-go-overlay.dtbo \
+	lion-overlay.dtbo \
+	sabah_lite-go-overlay.dtbo
+
+ums9230-1h10-overlay.dtbo-base := ums9230-base.dtb
+ums9230-1h10_go-overlay.dtbo-base := ums9230-base.dtb
+ums9230-4h10-overlay.dtbo-base := ums9230-base.dtb
+ums9230-4h10-go-overlay.dtbo-base := ums9230-base.dtb
+ums9230-6h10-overlay.dtbo-base := ums9230-base.dtb
+ums9230-6h10-umb9230s-overlay.dtbo-base := ums9230-base.dtb
+ums9230-6h10-customer-overlay.dtbo-base := ums9230-base.dtb
+ums9230-6h10-go-overlay.dtbo-base := ums9230-base.dtb
+ums9230-14c10-go-overlay.dtbo-base := ums9230-base.dtb
+lion-overlay.dtbo-base := ums9230-base.dtb
+sabah_lite-go-overlay.dtbo-base := ums9230-base.dtb
+endif
+
+ifeq ($(BSP_BUILD_FAMILY),qogirn6pro)
+dtb-$(CONFIG_ARCH_SPRD) += \
+	ums9620-1h10-overlay.dtbo \
+	ums9620-2h10-overlay.dtbo \
+	ums9620-2h10_uob-overlay.dtbo \
+	ums9620-2h10_uob_marlin3-overlay.dtbo
+
+ums9620-1h10-overlay.dtbo-base := ums9620-base.dtb
+ums9620-2h10-overlay.dtbo-base := ums9620-base.dtb
+ums9620-2h10_uob-overlay.dtbo-base := ums9620-base.dtb
+ums9620-2h10_uob_marlin3-overlay.dtbo-base := ums9620-base.dtb
+endif
+
+ifeq ($(BSP_BUILD_FAMILY),qogirn6l)
+dtb-$(CONFIG_ARCH_SPRD) += \
+	ums9610-haps-overlay.dtbo \
+	ums9610-zebu-flash-overlay.dtbo \
+	ums9621-1h10-overlay.dtbo \
+	ums9610-zebu-overlay.dtbo
+
+ums9610-haps-overlay.dtbo-base := ums9610-base.dtb
+ums9621-1h10-overlay.dtbo-base := ums9621-base.dtb
+ums9610-zebu-flash-overlay.dtbo-base := ums9610-base.dtb
+ums9610-zebu-overlay.dtbo-base := ums9610-base.dtb
+endif
+
+ifeq ($(BSP_BUILD_FAMILY),qogirn7)
+dtb-$(CONFIG_ARCH_SPRD) += \
+	ums9650-haps-overlay.dtbo
+
+ums9650-haps-overlay.dtbo-base := ums9650-base.dtb
+endif
+
+ifeq ($(BSP_BUILD_FAMILY),uis8520)
+dtb-$(CONFIG_ARCH_SPRD) += \
+	uis8520-k515-zebu-overlay.dtbo \
+	uis8520-1h10-emmc-overlay.dtbo \
+	uis8520-1h10-nand-overlay.dtbo \
+	uis8520-haps-spi-nand-overlay.dtbo
+
+uis8520-k515-zebu-overlay.dtbo-base := uis8520-base.dtb
+uis8520-1h10-emmc-overlay.dtbo-base := uis8520-base.dtb
+uis8520-1h10-nand-overlay.dtbo-base := uis8520-base.dtb
+uis8520-haps-spi-nand-overlay.dtbo-base := uis8520-base.dtb
+endif
+
+endif #//BSP_BUILD_ANDROID_OS
+
+else #//For UPSTREAM or AiAiAi
+
+dtb-$(CONFIG_ARCH_SPRD) += sc9836-openphone.dtb \
+			sp9860g-1h10.dtb	\
+			sp9863a-1h10.dtb	\
+			ums512-1h10.dtb
+
+endif #//BSP_BUILD_DT_OVERLAY

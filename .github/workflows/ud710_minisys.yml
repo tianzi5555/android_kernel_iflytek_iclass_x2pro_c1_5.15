@@ -1,0 +1,180 @@
+name: ud710-minisys
+
+# Builds the minimal, non-Android system that goes into the /system
+# partition, plus the thin boot ramdisk that finds it and switch_root()s
+# into it.  The Android boot chain (U-Boot -> BL31 -> 5.15 kernel ->
+# boot.img ramdisk) is unchanged; only the userspace is ours.
+#
+# Artifacts:
+#   system_min.img.gz      -> flash to the `system` partition
+#   ramdisk_thin.cpio.gz   -> goes into the boot.img ramdisk
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/minisys/**'
+      - '.github/workflows/ud710_minisys.yml'
+
+concurrency:
+  group: minisys-${{ github.ref }}
+  cancel-in-progress: true
+
+# publishing assets to a Release needs a token that may write contents
+permissions:
+  contents: write
+
+env:
+  ALPINE_VER: "3.24.4"
+  IMG_SIZE: "512M"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq e2fsprogs qemu-user-static
+
+      - name: download Alpine aarch64 rootfs
+        run: |
+          set -e
+          url="https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/alpine-minirootfs-${ALPINE_VER}-aarch64.tar.gz"
+          curl -fsSL --retry 3 -o alpine.tar.gz "$url"
+          ls -l alpine.tar.gz
+          sha256sum alpine.tar.gz
+
+      - name: build system root tree
+        run: |
+          set -e
+          rm -rf root && mkdir -p root
+          sudo tar -xzf alpine.tar.gz -C root
+          sudo cp -a .github/minisys/system-files/. root/
+          sudo install -D -m 0755 .github/minisys/system-init root/sbin/minisys-init
+          sudo mkdir -p root/etc/minisys
+          printf 'UD710 minimal system (non-Android)\nbase   : Alpine %s\nbuilt  : %s\ncommit : %s\n' \
+            "$ALPINE_VER" "$(date -u +%FT%TZ)" "$GITHUB_SHA" | sudo tee root/etc/minisys/BUILD >/dev/null
+          echo "---- /etc/minisys-release ----"
+          cat root/etc/minisys-release
+          echo "---- /sbin/minisys-init ----"
+          head -3 root/sbin/minisys-init
+
+      - name: build ext4 system image
+        run: |
+          set -e
+          # root/ was extracted with sudo, so its files are root-owned (0700 on
+          # /root etc.) and mke2fs -d cannot read them as the runner user.
+          sudo rm -f system_min.img
+          truncate -s "$IMG_SIZE" system_min.img
+          sudo mke2fs -q -t ext4 -b 4096 -O ^has_journal -L minisys -d root system_min.img
+          sudo e2fsck -fn system_min.img
+          sudo chown "$(id -u):$(id -g)" system_min.img
+          ls -l system_min.img
+          dumpe2fs -h system_min.img 2>/dev/null | grep -E 'Filesystem volume name|Block count|Block size|Filesystem features'
+          echo "---- root dir of image ----"
+          debugfs -R 'ls -l /' system_min.img 2>/dev/null | head -20 || true
+
+      - name: verify image content (loop mount + aarch64 chroot)
+        run: |
+          set -e
+          # chroot needs to write the emulator into the tree, so verify on a
+          # throw-away copy and keep the shipped image byte-identical.
+          cp system_min.img verify.img
+          mkdir -p mnt
+          sudo mount -o loop verify.img mnt
+          test -f mnt/etc/minisys-release      || { echo '!! marker missing'; exit 1; }
+          test -x mnt/bin/busybox              || { echo '!! busybox missing'; exit 1; }
+          test -x mnt/sbin/minisys-init        || { echo '!! init missing'; exit 1; }
+          test -f mnt/lib/ld-musl-aarch64.so.1 || { echo '!! musl loader missing'; exit 1; }
+          echo "---- running busybox inside the image (real chroot) ----"
+          sudo cp /usr/bin/qemu-aarch64-static mnt/usr/bin/
+          sudo chroot mnt /usr/bin/qemu-aarch64-static /bin/busybox sh -c \
+            'echo "CHROOT-OK"; uname -m; cat /etc/minisys-release; ls /sbin'
+          echo "---- syntax-check the init script ----"
+          sudo chroot mnt /usr/bin/qemu-aarch64-static /bin/busybox sh -n /sbin/minisys-init \
+            && echo "minisys-init: syntax OK"
+          sudo umount mnt
+          rm -f verify.img
+
+      - name: build thin boot ramdisk
+        run: |
+          set -e
+          rm -rf boot-overlay && mkdir -p boot-overlay
+          cp .github/minisys/boot-init boot-overlay/init
+          chmod 0755 boot-overlay/init
+          python3 .github/minisys/mkinitramfs.py \
+            --root alpine.tar.gz \
+            --overlay boot-overlay \
+            --only /init,/bin/busybox,/bin/sh,/lib/ld-musl \
+            --out ramdisk_thin.cpio.gz
+          ls -l ramdisk_thin.cpio.gz
+          python3 - <<'PY'
+          import gzip
+          raw = gzip.open('ramdisk_thin.cpio.gz', 'rb').read()
+          names = []
+          i = 0
+          while i < len(raw) and raw[i:i+6] == b'070701':
+              f = [int(raw[i+6+j*8:i+6+(j+1)*8], 16) for j in range(13)]
+              nsize, size = f[11], f[6]
+              name = raw[i+110:i+110+nsize-1].decode()
+              names.append(name)
+              i += 110 + nsize
+              i += (-i) % 4
+              i += size + ((-size) % 4)
+              if name == 'TRAILER!!!':
+                  break
+          print('cpio entries:', len(names))
+          for n in names[:12]:
+              print('  ', n)
+          assert 'init' in names, 'init missing from ramdisk'
+          PY
+
+      - name: compress artifacts
+        run: |
+          set -e
+          gzip -9 -k -f system_min.img
+          ls -l system_min.img.gz ramdisk_thin.cpio.gz
+          sha256sum system_min.img.gz ramdisk_thin.cpio.gz | tee SHA256SUMS.txt
+
+      - name: upload artifacts (best effort)
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud710-minisys
+          path: |
+            system_min.img.gz
+            ramdisk_thin.cpio.gz
+            SHA256SUMS.txt
+          retention-days: 14
+
+      # Actions 产物配额早就满了(要 6-12 小时才重算), 真正发货走 Release。
+      - name: publish-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -e
+          TAG="minisys-$(echo "$GITHUB_SHA" | cut -c1-12)"
+          upload() {
+            for try in 1 2 3 4 5; do
+              if gh release upload "$TAG" "$1" --clobber; then return 0; fi
+              echo "  upload attempt $try failed, retry in $((try*5))s"
+              sleep $((try*5))
+            done
+            return 1
+          }
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TAG" \
+              --notes "UD710 minimal system (non-Android), Alpine $ALPINE_VER, sha=$GITHUB_SHA"
+          fi
+          upload system_min.img.gz || { echo "!! system_min.img.gz upload failed"; exit 1; }
+          upload ramdisk_thin.cpio.gz || { echo "!! ramdisk upload failed"; exit 1; }
+          upload SHA256SUMS.txt || true
+          echo "OK(publish): $TAG"
+          gh release view "$TAG" --json tagName,assets \
+            --jq '.assets[] | "  asset \(.name) \(.size) bytes"' || true

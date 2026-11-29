@@ -1,0 +1,1258 @@
+name: UD710-5.15-Kernel
+
+# 仓库默认 GITHUB_TOKEN 是只读的(default_workflow_permissions=read),
+# 但 workflow 里显式申请可以提到 write —— 探针已实测 "Contents: write" 生效。
+# 需要它来建 Release 上传内核产物(产物配额已满, 且 6-12 小时才重算)。
+permissions:
+  contents: write
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+    paths:
+      - ".github/workflows/ud710_kernel.yml"
+      - ".github/kernel/**"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: free-disk
+        run: df -h /
+
+      - name: ccache
+        uses: hendrikmuhs/ccache-action@v1
+        with:
+          key: ud710-515-gcc
+          max-size: 5G
+
+      - name: deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            dwarves zip ccache bc bison flex libssl-dev libelf-dev
+
+      - name: toolchain-info
+        run: |
+          aarch64-linux-gnu-gcc --version
+          ccache --version | head -1
+
+      - name: kernel-src
+        run: |
+          git clone --depth 1 https://github.com/Evarentha/android_kernel_iflytek_iclass_c8pro_5.15.git linux
+          cd linux && grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile
+
+      # ---- v33 诊断: 全树定位两个字符串 ----
+      # CI 有整棵树, 每步 grep 只要几秒; 本地抓单文件三次都没抓到关键位置,
+      # GitHub 代码搜索对这个仓库又返回 total_count=0, 所以只能在这里查。
+      # 只打印不判死, 任何一步 grep 落空都不影响构建。
+      #
+      # (1) preemptoff_warn —— v32 实测每打一条 printk 就跟 5 行栈回溯, 但当时
+      #     CONFIG_IRQSOFF_WARN 已经是 n(闸门过了才可能构建成功), 证明它不是
+      #     这个开关管的。栈是:
+      #       trace_preempt_off+0xd0/0xf8
+      #       preempt_latency_start+0x9c/0xdc
+      #       preempt_count_add+0x28/0x38
+      #       vprintk_emit+0xb0/0x1cc
+      #     本地抓到的 include/linux/preempt.h:192 是原版 mainline:
+      #       #if defined(CONFIG_DEBUG_PREEMPT) || defined(CONFIG_TRACE_PREEMPT_TOGGLE)
+      #     而 TRACE_PREEMPT_TOGGLE 是被 PREEMPT_TRACER / IRQSOFF_TRACER /
+      #     PROVE_LOCKING select 上来的 —— v28~v32 一直在拧 IRQSOFF_WARN 这个错的旋钮。
+      #
+      # (2) android,CustomIPI —— v32 实测 /trusty/irq 的 interrupt-templates 指向
+      #     /interrupt-controller, compatible="android,CustomIPI", #interrupt-cells=1,
+      #     出厂 DTB 和我们的 v21 在这两个属性上取值完全一致(只有 phandle 编号
+      #     0x11e vs 0x127 不同)。trusty-irq.c:343 irq_create_of_mapping() 返回 0,
+      #     :345 把它翻成 -EINVAL, 于是:
+      #       irq: no irq domain found for interrupt-controller !
+      #       sprd-trusty-irq trusty:irq: trusty_irq_create_irq_mapping failed (-22)
+      #       sprd-trusty-irq trusty:irq: failed to initialize irq 13, irq will be ignored
+      #     trusty-irq.c:70 #define IPI_TRUSTY_SMC 13, 就是这个 TEE->AP 的 SGI。
+      #     drivers/irqchip/Makefile 在 4.14 和 5.15 两棵树里非 mainline 条目都只有
+      #     irq-sprd-ipa.o, 所以这个 irq_domain 的驱动在别处, 或者根本不存在。
+      - name: diag-strings
+        run: |
+          cd linux
+          echo "=== [1] preemptoff_warn ==="
+          grep -rn 'preemptoff_warn' . 2>/dev/null | head -40 || true
+          echo "=== [1] end ==="
+          echo
+          echo "=== [1b] preempt_latency_start / trace_preempt_off 定义与调用 ==="
+          grep -rn 'preempt_latency_start\|trace_preempt_off' --include='*.c' --include='*.h' . 2>/dev/null | head -30 || true
+          echo "=== [1b] end ==="
+          echo
+          echo "=== [1c] lib/Kconfig.debug 里 TRACE_PREEMPT_TOGGLE / PREEMPT_TRACER / IRQSOFF_TRACER ==="
+          grep -n -A9 'config TRACE_PREEMPT_TOGGLE\|config PREEMPT_TRACER\|config IRQSOFF_TRACER\|config SCHED_TRACER\|config DEBUG_PREEMPT' lib/Kconfig.debug 2>/dev/null | head -70 || true
+          echo "=== [1c] end ==="
+          echo
+          echo "=== [2] android,CustomIPI ==="
+          grep -rn 'CustomIPI' . 2>/dev/null | head -40 || true
+          echo "=== [2] end ==="
+          echo
+          echo "=== [2b] drivers/trusty 目录 ==="
+          ls -la drivers/trusty/ 2>/dev/null | head -30 || true
+          echo
+          echo "=== [2c] 其它可能注册该 irq_domain 的位置 ==="
+          grep -rln 'CustomIPI\|custom_ipi\|custom-ipi' drivers/ kernel/ arch/arm64/ 2>/dev/null | head -20 || true
+          echo "=== [2c] end ==="
+          echo
+          echo "=== [2d] trusty-irq 的 of_match 表(确认 v31 的 android, 补丁仍在) ==="
+          sed -n '610,635p' drivers/trusty/trusty-irq.c 2>/dev/null || true
+          echo
+          # ---- v34: 顺手把其余日志噪声源的 Kconfig 门也查出来 ----
+          # 115200 波特下每一行 printk 都是真金白银的启动时间, 而且 v32 日志里
+          # 很多段落是每行打印两遍。除了 preemptoff_warn, 日志里还有这些高频噪声:
+          #   irq_monitor: hwirq:42(mmc0) handled 14174 times ...   (计数还是垃圾值
+          #                                                        2375519358)
+          #   sc2730-regulator ...: regulator debugfs is disabled    (每个 regulator
+          #                                                        打一次, v32 里 26 次)
+          #   |__c2e/|__d2e/|__blocks/|__speed mmc0: ...             (eMMC 健康监控,
+          #                                                        每 10~30 秒 4 行 x2)
+          #   printk_cpuid: add cpu ID info to kernel log
+          # 这一轮只查不动, 拿到符号名之后 v35 再决定关哪些。
+          echo "=== [3] 其余噪声源的定义位置 ==="
+          for pat in 'irq_monitor: Add monitor' 'regulator debugfs is disabled' '__c2e' '__speed' 'printk_cpuid'; do
+            echo "--- 字符串: [$pat]"
+            grep -rn --include='*.c' -- "$pat" . 2>/dev/null | head -6 || true
+          done
+          echo "=== [3] end ==="
+          echo
+          echo "=== [3b] drivers/unisoc_platform 目录 ==="
+          ls -la drivers/unisoc_platform/ 2>/dev/null | head -40 || true
+          echo
+          echo "=== [3c] unisoc_platform 下所有 Makefile 的 obj- 行 ==="
+          grep -rn 'obj-\$(' drivers/unisoc_platform/ 2>/dev/null | grep Makefile | head -60 || true
+          echo "=== [3c] end ==="
+          echo
+          echo "=== [3d] preemptirq_warn 目录全貌 ==="
+          ls -la drivers/unisoc_platform/preemptirq_warn/ 2>/dev/null || true
+          cat drivers/unisoc_platform/preemptirq_warn/Makefile 2>/dev/null || true
+          cat drivers/unisoc_platform/preemptirq_warn/Kconfig 2>/dev/null || true
+          grep -n -B3 -A12 'config PREEMPT_WARN\|config IRQSOFF_WARN' drivers/unisoc_platform/Kconfig drivers/unisoc_platform/*/Kconfig 2>/dev/null | head -60 || true
+          echo "=== [3d] end ==="
+
+      # CB-X2 is system-as-root: fix the reference DTB bootargs
+      - name: fix-bootargs
+        run: |
+          set -e
+          DTS=linux/arch/arm64/boot/dts/sprd/ud710-2h10.dts
+          sed -i 's|root=/dev/ram0 rw|root=/dev/mmcblk0p30 rootfstype=ext4 ro rootwait|' "$DTS"
+          grep -q 'root=/dev/mmcblk0p30' "$DTS" || { echo "bootargs fix failed"; exit 1; }
+          echo "bootargs patched OK"
+
+      # CB-X2 uses lcd_tv105wum_mipi_hd panel (not the C8Pro's rm69380)
+      - name: apply-cbx2-dts
+        run: |
+          set -e
+          K=linux/arch/arm64/boot/dts/sprd
+          cp .github/kernel/lcd_tv105wum_mipi_hd.dtsi "$K/lcd/"
+          sed -i 's|#include "lcd/lcd_rm69380_fpga_mipi.dtsi"|#include "lcd/lcd_tv105wum_mipi_hd.dtsi"|' "$K/ud710-2h10.dts"
+          grep -q 'lcd_tv105wum_mipi_hd.dtsi' "$K/ud710-2h10.dts" || { echo "panel patch failed"; exit 1; }
+          echo "panel patched OK"
+
+      # Bypass broken platform-driver matching: force clock nodes via initcall
+      - name: force-clk-init
+        run: |
+          set -e
+          cp .github/kernel/force_clk_init.py /tmp/
+          python3 /tmp/force_clk_init.py
+          grep -c 'roc1_clk_force_probe_dev' linux/drivers/clk/sprd/roc1-clk.c || { echo "!! force patch failed"; exit 1; }
+
+      # Keep the GPU clock binding and force-probe diagnostics visible.
+      - name: quiet-boot-logs
+        run: python3 .github/kernel/quiet_boot_logs.py linux
+
+      # ---- v31: Trusty 的 compatible 前缀不匹配 (keymaster exit 1 的根因) ----
+      # drivers/trusty/trusty-core.c 的 of_match_table 只认 "sprd,trusty-smc-v1",
+      # 而 CB-X2 原厂 DTB 的 //trusty 子树写的是 "android,trusty-smc-v1"(已确认
+      # 原厂与我们的 DTB 在这四个节点上逐字节一致, 所以不是我们的 DTB 改坏了)。
+      # 这棵树是给 C8Pro 写的, C8Pro 用 sprd, 前缀。四个 trusty 驱动一个都绑不上:
+      #   trusty_probe() 不执行 -> 没有 /dev/trusty-ipc-dev0
+      #   -> vendor.keymaster-3-0 exited with status 1
+      #   -> hwservicemanager 反复发 interface_start, init 回
+      #      "Could not find service hosting interface ...IKeymasterDevice/default"
+      #   -> vdc --wait cryptfs enablefilecrypto 的 SVC_EXEC 永久等待(AOSP 9 无超时)
+      #   -> init 停在 post-fs-data, adbd / zygote 永不启动
+      # 注意: "sprd-trusty-pm: Trusty fastcall SMC_FC_SYNC_TIMER_CNT failed(-1)"
+      # 不是独立故障 —— trusty-pm.c 传的是 NULL device, 直接走 SMC 层, core 没
+      # 绑定时它必然失败。修好 core 之后这条应该一起消失。
+      # 详细推导见 .github/kernel/fix_trusty_compat.py 的文档字符串。
+      - name: fix-trusty-compatible
+        run: |
+          set -e
+          cp .github/kernel/fix_trusty_compat.py /tmp/
+          python3 /tmp/fix_trusty_compat.py linux
+          for f in trusty-core.c trusty-irq.c trusty-log.c trusty-virtio.c; do
+            p="linux/drivers/trusty/$f"
+            s=$(grep -c '\.compatible = "sprd,trusty' "$p" || true)
+            a=$(grep -c '\.compatible = "android,trusty' "$p" || true)
+            if [ "$s" -ge 1 ] && [ "$a" -ge 1 ]; then
+              echo "  OK  $f  sprd=$s android=$a"
+            else
+              echo "!!  $f  sprd=$s android=$a, 补丁没生效, 别浪费这一轮编译"; exit 1
+            fi
+          done
+
+      # ---- v32: trusty-log 越界读导致 swapper/0 panic ----
+      # v31 让 trusty-core 第一次绑定成功(trusty version: roc1, Built Jul 14 2020,
+      # selected api version: 2 (requested 3)), 但随即:
+      #   WARNING at drivers/trusty/trusty-log.c:87 trusty_dump_logs+0x174/0x17c
+      #   trusty: log overflow(sz 0)
+      #   pc : trusty_dump_logs+0x144/0x17c   Code: ... (39403263) = ldrb w3,[x19,#12]
+      #   Kernel panic - not syncing: Oops: Fatal exception
+      # struct log_rb 的 data[0] 偏移正是 12, 与出错地址 = x19 + 0xC 吻合。
+      # 根因: 这台 TOS 对 SMC_SC_SHARED_LOG_VERSION / SMC_SC_SHARED_LOG_ADD 都返回
+      # 成功, 却从不填充 ring buffer 头部, 于是 sz 停在 0; 而 log_read_line() 的
+      # mask = sz - 1 回绕成 SIZE_MAX, log->data[get++ & mask] 彻底失去边界;
+      # trusty_log_probe() 又无条件写 s->dumpable = 1, 从不校验头部。
+      # 不关 CONFIG_TRUSTY_LOG 是因为它是排查 keymaster 的唯一安全侧日志通道,
+      # 而 keymaster 正是当前唯一挡住开机的东西。
+      # 完整证据链见 .github/kernel/fix_trusty_log_oob.py 的文档字符串。
+      - name: fix-trusty-log-oob
+        run: |
+          set -e
+          cp .github/kernel/fix_trusty_log_oob.py /tmp/
+          python3 /tmp/fix_trusty_log_oob.py linux
+          grep -q 'bad ring buffer size' linux/drivers/trusty/trusty-log.c \
+            || { echo "!! trusty-log 补丁没生效, 别浪费这一轮编译"; exit 1; }
+          grep -q 'WARN_ON(!is_power_of_2(log->sz));' linux/drivers/trusty/trusty-log.c \
+            && { echo "!! 裸 WARN_ON 还在, 补丁不完整"; exit 1; } || true
+
+      # ---- v37: ext4 system-zone 节点取证 (只在诊断档) ----
+      # 已实机确认的崩溃现场: ext4_sb_block_valid+0x88 的 `ldr x2,[x0,#24]`
+      # 把 ASCII 文本 0x3020303020303020 当成 rbtree 节点指针解引用。
+      # 被走坏的是 struct ext4_system_zone(40B, 专用 cache)。
+      # 这个补丁在解引用之前做合法性校验, 命中就打印"该节点现在属于哪个
+      # slab cache"——cache 名会直接告诉我们它是"还活着被原地写坏"还是
+      # "已被释放并被谁复用", 这是定位写入者最省一轮的证据。
+      - name: ext4sz-diag
+        run: |
+          set -e
+          PROFILE=$(tr -d ' \t\r\n' < .github/kernel/diag_profile 2>/dev/null || true)
+          [ -n "$PROFILE" ] || PROFILE=kfence
+          if [ "$PROFILE" != "kfence" ]; then
+            echo "profile=$PROFILE -> skip ext4 system-zone diagnostics"
+            exit 0
+          fi
+          python3 .github/kernel/ext4sz_diag.py
+          grep -q 'ext4sz_report(sb, n, start_blk, count);' linux/fs/ext4/block_validity.c \
+            || { echo "!! ext4sz 补丁没生效, 别浪费这一轮编译"; exit 1; }
+          grep -q 'EXT4SZ: CORRUPT node' linux/fs/ext4/block_validity.c \
+            || { echo "!! ext4sz 报告函数缺失"; exit 1; }
+          echo "OK(ext4sz-diag)"
+
+      # ---- v38: 两个已确证的野写 bug + 页表页归属取证（只在诊断档） ----
+      # A. unisoc_sysdump.c: DT 没有 "sysdumpinfo-mem" 节点时回退到
+      #    SPRD_SYSDUMP_MAGIC=0x85500000（ramdisk 地址，开机后就是普通 RAM），
+      #    然后把日期/路径/ELF 头文本写进去，无 pfn_valid 校验。
+      #    本机日志每次开机都有 "Not find sysdumpinfo-mem node from dts,
+      #    use RAMDISK addr when panic" ⇒ 这个分支每次都在走。
+      #    改成节点缺失即禁用。
+      # B. sprd_wdh.c:208 vsprintf 进 static char[256]，无界 ⇒ 改 vsnprintf。
+      # C. arch/arm64/mm/fault.c: 内核缺页时打印"那个 PTE 页现在归谁"，
+      #    用来区分 野写 / 页表页被回收成页缓存 / 被拿去做了 slab。
+      - name: v40-diag
+        run: |
+          set -e
+          PROFILE=$(tr -d ' \t\r\n' < .github/kernel/diag_profile 2>/dev/null || true)
+          [ -n "$PROFILE" ] || PROFILE=kfence
+          if [ "$PROFILE" != "kfence" ]; then
+            echo "profile=$PROFILE -> skip v40 diagnostics"
+            exit 0
+          fi
+          python3 .github/kernel/v40_diag.py
+          grep -q 'UD710v40:sysdump' linux/drivers/unisoc_platform/sysdump/unisoc_sysdump.c \
+            || { echo '!! sysdump reflag gate missing'; exit 1; }
+          grep -q 'memblock_reserve(0x92000000UL, 0x1400000UL);' linux/arch/arm64/kernel/setup.c \
+            || { echo '!! v42 uboot-window reserve missing from setup.c'; exit 1; }
+          grep -q 'UD710v42: reserved uboot window' linux/arch/arm64/kernel/setup.c \
+            || { echo '!! v42 pr_info marker missing from setup.c'; exit 1; }
+          grep -q 'UD710v40:pmic' linux/drivers/mfd/sprd-pmic-spi.c \
+            || { echo '!! sprd-pmic-spi error-path fix missing'; exit 1; }
+          grep -q 'UD710v40:adi' linux/drivers/spi/spi-sprd-adi.c \
+            || { echo '!! spi-sprd-adi double-put fix missing'; exit 1; }
+          grep -q 'UD710v40:wdh' linux/drivers/unisoc_platform/hang_debug/sprd_wdh.c \
+            || { echo '!! sprd_wdh vsprintf fix missing'; exit 1; }
+          grep -q 'ud710_pte_page_diag(addr);' linux/arch/arm64/mm/fault.c \
+            || { echo '!! arm64 pte-page diagnostics missing'; exit 1; }
+          grep -q 'UD710v41/v42:ubootlog' linux/arch/arm64/kernel/setup.c \
+            || { echo '!! U-Boot log reservation missing (根因修复)'; exit 1; }
+          # 关键回归防线: sysdump 的初始化不能被跳过, 否则 sprd_sysdump_info 为 NULL,
+          # minidump_save_extend_information() 返回 -1, PMIC probe 走坏的错误路径,
+          # 没有 regulator -> eMMC 起不来 -> 用户态挂死(这就是 v39 的翻车方式)。
+          if grep -q 'sysdump/minidump disabled' linux/drivers/unisoc_platform/sysdump/unisoc_sysdump.c; then
+            echo '!! sysdump_early_init 又被改成提前 return 了 —— 会打死 PMIC/eMMC'; exit 1
+          fi
+          echo "OK(v40-diag)"
+
+      - name: v43-boot-fixes
+        run: |
+          set -e
+          python3 .github/kernel/v43_boot_fixes.py linux
+          python3 .github/kernel/v49_quiet_logs.py linux
+          python3 .github/kernel/v51_no_goodix_uaf.py linux
+          python3 .github/kernel/v52_boot_blockers.py linux
+          python3 .github/kernel/v53_ion_heapid.py linux
+          python3 .github/kernel/v53_mixer_controls.py linux
+          python3 .github/kernel/v55_codec_defer.py linux
+          python3 .github/kernel/v57_audio_bare_mbox.py linux
+          python3 .github/kernel/v60_fixes.py linux
+          python3 .github/kernel/v61_prime_import.py linux
+          grep -q 'UD710v61: prime_import enter' linux/drivers/unisoc_platform/sprd_disp/sprd_gem.c
+          grep -q 'gem_prime_import\t= sprd_gem_prime_import' linux/drivers/unisoc_platform/sprd_disp/sprd_drm.c
+          grep -q 'sprd,iommuexroc1-dispc' linux/drivers/unisoc_platform/iommu/sprd_iommu.c
+          grep -q 'UD710v43: sprd_drm card0 ready' linux/drivers/unisoc_platform/sprd_disp/sprd_drm.c
+          grep -q 'sprd_drm_card0_ready' linux/drivers/gpu/rogue/kernel/drivers/staging/imgtec/pvr_platform_drv.c
+          grep -q 'of_property_read_u32(node, "mode", &mode)' linux/drivers/usb/typec/sc27xx_typec.c
+          grep -q 'UD710v44: sc27xx-typec' linux/drivers/usb/typec/sc27xx_typec.c
+          grep -q 'sprd,dst' linux/drivers/unisoc_platform/modem/sipc/sipc.c
+          grep -q 'sprd,dst' linux/drivers/unisoc_platform/modem/sipc/spipe.c
+          grep -q 'sprd,dst' linux/drivers/unisoc_platform/modem/sipc/spool.c
+          grep -q 'num = 16;' linux/drivers/unisoc_platform/net/sipa_sys/sipa_sys_pd.c
+          grep -q 'syscon_regmap_lookup_by_name' linux/drivers/unisoc_platform/net/sipa_sys/sipa_sys_phy/sipa_sys_phy_v1.c
+          grep -q 'sprd,dst' linux/drivers/unisoc_platform/modem/sipc/sipx.c
+          grep -q 'UD710v45: audio sipc not ready' linux/drivers/misc/sprd_audio/audiocpboot/sprd_audcp_boot.c
+          grep -q 'registering card anyway' linux/sound/soc/sprd/roc1/sprd-asoc-card-utils.c
+          grep -q 'UD710v48: real sound@0 failed' linux/sound/soc/sprd/roc1/vbc-rxpx-codec-sc27xx.c
+          grep -q 'UD710v48: mailbox probed' linux/drivers/unisoc_platform/modem/mailbox/unisoc-mailbox-hal.c
+          grep -q 'UD710v51: goodix device confirm failed, keep probing' linux/drivers/input/touchscreen/goodix_ts_core.c
+          grep -q 'UD710v51: v48 freed core_data' linux/drivers/input/touchscreen/goodix_ts_core.c
+          grep -q 'heap.id = 1 << heap_data->id;' linux/drivers/staging/android/ion/sprd/sprd_ion.c \
+            || { echo '!! v60 ion heap bitmask missing'; exit 1; }
+          grep -q 'UD710v60: ignoring surface mode' linux/drivers/unisoc_platform/sprd_disp/sprd_dsi_panel.c \
+            || { echo '!! v60 native panel mode fix missing'; exit 1; }
+          grep -q 'UD710v60: trusty-log contiguous' linux/drivers/trusty/trusty-log.c \
+            || { echo '!! v60 trusty-log contiguous ABI fix missing'; exit 1; }
+          grep -q 'UD710v60: fgu calib_resist' linux/drivers/power/supply/sprd_sc27xx_fuel_gauge.c \
+            || { echo '!! v60 fgu calib_resist fallback missing'; exit 1; }
+          grep -q 'UD710v60: vchg using USB2 phy fallback' linux/drivers/power/supply/sprd_vchg_detect.c \
+            || { echo '!! v60 vchg USB2 phy fallback missing'; exit 1; }
+          grep -q 'UD710v60: optional charger' linux/drivers/power/supply/charger-manager.c \
+            || { echo '!! v60 charger-manager optional prune missing'; exit 1; }
+          grep -q 'UD710v53: contract-only control' linux/sound/soc/sprd/roc1/codec/sprd/sc2730/sprd-codec.c
+          grep -q 'SOC_SINGLE_EXT("Open SmartAmp IV SENSE"' linux/sound/soc/sprd/roc1/dai/vbc/v4/vbc-codec.c
+          grep -q 'UD710v55: the vendor 4.14 tree only substitutes the dummy' linux/sound/soc/sprd/roc1/sprd-asoc-card-utils.c
+          # v57: 音频唤醒必须退回 4.14 的裸 mailbox 语义 —— ipc 先入表、通道可有可无、
+          # 发送失败不上报; 忙等上限收敛到 2000。
+          grep -q 'UD710v57: audio bare mailbox' linux/drivers/misc/sprd_audio/audiosipc/audio-smsg.c \
+            || { echo '!! v57 audio bare-mailbox marker missing from audio-smsg.c'; exit 1; }
+          grep -q 'aud_smsg_ipcs\[dst\] = ipc;' linux/drivers/misc/sprd_audio/audiosipc/audio-smsg.c \
+            || { echo '!! v57 aud_smsg_ipcs[] publish moved/removed'; exit 1; }
+          grep -q '#define TRY_CNT_MAX 2000' linux/drivers/misc/sprd_audio/agdsp_access/agdsp_access.c \
+            || { echo '!! v57 agdsp busy-wait bound missing'; exit 1; }
+          if grep -q '#define TRY_CNT_MAX 1000000' linux/drivers/misc/sprd_audio/agdsp_access/agdsp_access.c; then
+            echo '!! 1e6 x udelay(5) busy-wait came back'; exit 1
+          fi
+          grep -q 'skipping minidump/last_kmsg/vmcoreinfo (UD710v52)' linux/drivers/unisoc_platform/sysdump/unisoc_sysdump.c
+          grep -q 'UD710v59: sysdump disabled, ignoring minidump_save_extend_information' linux/drivers/unisoc_platform/sysdump/unisoc_sysdump.c \
+            || { echo '!! v59 minidump_save_extend_information no-op missing'; exit 1; }
+          grep -q 'UD710v49: dwc3 not ready' linux/drivers/usb/musb/musb_sprd.c
+          grep -q 'UD710v49: do NOT use kzalloc() + SetPageReserved()' linux/drivers/unisoc_platform/sysdump/last_kmsg.c
+          grep -q 'UD710v49: last_kmsg owns' linux/drivers/unisoc_platform/sysdump/last_kmsg.c
+          grep -q 'sysdump disabled (UD710v50)' linux/drivers/unisoc_platform/sysdump/unisoc_sysdump.c
+          grep -q 'UD710v50: the length comes straight from the user' linux/drivers/unisoc_platform/sysdump/unisoc_sysdump.c
+          grep -q 'UD710v50: hang info slab page' linux/drivers/unisoc_platform/sysdump/hang_monitor.c
+          grep -q 'UD710v50: the old code copied log_buf_pos' linux/drivers/unisoc_platform/hang_debug/sprd_wdh.c
+          grep -q 'UD710v49: the periodic |__c2e' linux/drivers/mmc/host/sdhci-sprd-debug.c
+          grep -q 'UD710v43: Initializing CustomIPI irq domain' linux/arch/arm64/kernel/smp.c
+          grep -q 'arm64_handle_custom_ipi' linux/drivers/irqchip/irq-gic-v3.c
+          echo "OK(v43-boot-fixes)"
+
+      - name: config
+        run: |
+          set -e
+          cd linux
+          export CCACHE_DIR="$HOME/.ccache"
+          # ---- v28: 换基座 ----
+          # 从 sprd_udx710_defconfig(187KB, 整份 .config, 调试项全开)
+          # 换成 iflytek_iclass-c8pro_defconfig(18KB, 715 行, 626 个 =y / 只有 2 个 =m)。
+          #
+          # 为什么换: 那份 c8pro defconfig 是内核作者(Evarentha / "LinearTeam
+          # Mitochodria")为**同一家 iFLYTEK、同一颗 ROC1 SoC** 的设备亲手写的,
+          # 而且他本来就是按"全部内建、不依赖模块"设计的 —— 跟我们的约束一致
+          # (我们从不 make modules, 而 5.15 拒绝原厂 4.14 编的 .ko)。
+          #
+          # 它直接解决了我们踩的几个坑:
+          #   MITOCHODRIA_ROC1_PVR=y        PowerVR Rogue GPU 内建
+          #                                 (drivers/gpu/rogue, Kconfig help 原文:
+          #                                  "Built in so the factory vendor filesystem
+          #                                   need not be changed to replace its
+          #                                   4.14 module") —— pvrsrvkm.ko 加载不了
+          #                                  这条就不用管了, 而且 vendor 里的
+          #                                  libGLESv2_POWERVR_ROGUE.so 用户态不用换
+          #   MITOCHODRIA_SENSOR_HUB_LEGACY / _VBC_LEGACY_ABI / _RTC_* / _CM4_LOADER /
+          #   _BCM_UART_LPM                 传感器、音频 VBC、RTC、协处理器、蓝牙串口
+          #                                 的旧 ABI 兼容层
+          #   MITOCHODRIA_MODULE_SKIP_VERMAGIC_VERSION / _SKIP_MODULE_LAYOUT_CRC
+          #                                 放过模块 vermagic 与 module_layout CRC 校验
+          #   没有 CONFIG_CMDLINE           所以 kvm-arm.mode=protected 和
+          #                                 cgroup_disable=pressure 这两个坑天然不存在
+          #   没有 CONFIG_IRQSOFF_WARN      v27 日志里 irqsoff_warn/preemptoff_warn
+          #                                 刷屏 + UART 溢出乱码的根源(见下面专门处理)
+          #
+          # 注意: defconfig 管的是 SoC 级驱动, 板级差异(面板/传感器/充电IC/音频功放)
+          # 由 DTB 承担, 而 DTB 我们一直用本机原厂 DTB 改, 不用树里编出来的那份。
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out iflytek_iclass-c8pro_defconfig
+
+          force_kv() {
+            if [ "$2" = "n" ]; then
+              # kconfig 里关闭的 bool 必须写成 "# CONFIG_X is not set",
+              # 直接写 CONFIG_X=n 有些版本会被 olddefconfig 当字符串丢掉。
+              # 先删掉两种旧写法, 再统一追加注释形式。
+              sed -i "/^CONFIG_$1=/d" out/.config
+              sed -i "/^# CONFIG_$1 is not set$/d" out/.config
+              echo "# CONFIG_$1 is not set" >> out/.config
+              return
+            fi
+            if grep -q "^# CONFIG_$1 is not set" out/.config; then
+              sed -i "s/^# CONFIG_$1 is not set/CONFIG_$1=$2/" out/.config
+            elif grep -q "^CONFIG_$1=" out/.config; then
+              sed -i "s/^CONFIG_$1=.*/CONFIG_$1=$2/" out/.config
+            else
+              echo "CONFIG_$1=$2" >> out/.config
+            fi
+          }
+
+          # ---- v19: 关掉 binderfs, 回到静态 binder 设备 ----
+          # 现场证据(串口日志 sniff_COM20.log, v15内核+v18 DTB):
+          #   [ 81.891] init: starting service 'servicemanager'...
+          #   [ 81.963] init: Service 'servicemanager' (pid 165) exited with status 255
+          #   [ 83.626] init: Service 'hwservicemanager' (pid 166) received signal 6
+          #   ... 之后每一个 vendor HIDL 服务都是 exited with status 1 ...
+          #   [156.487] init: critical process 'servicemanager' exited 4 times in 4 minutes
+          #   [156.503] init: Reboot start, reason: reboot, rebootTarget: bootloader
+          # 内核侧证据(build_v15/System.map):
+          #   init_binder_device -> 0 命中(创建静态 /dev/binder 的函数被编译掉了)
+          #   binderfs_fill_super / binderfs_* -> 全套都在
+          # 原因: 5.15 的 drivers/android/binder.c 在 CONFIG_ANDROID_BINDERFS=y 时,
+          #   把 binder/hwbinder/vndbinder 三个 misc 设备的注册整段 #else 掉,
+          #   设备只能靠"挂载 binderfs + 建 symlink"出现, 而这是 Android 10 的 init
+          #   才会做的动作。本机是 Android 9 userspace, init 只会 open("/dev/binder"),
+          #   节点永远不存在 -> servicemanager 立刻退出 -> 4次后 init 主动重启。
+          # M3 上 Android 15 时再把这一行改回 y。
+          force_kv ANDROID_BINDERFS n
+          force_kv ANDROID_BINDER_IPC y
+          force_kv PSI y
+
+          # Display stack (dualusb_monitor.c is obj-y, needs panel_notifier)
+          force_kv UNISOC_DISP y
+          force_kv DRM_SPRD_DPU0 y
+          force_kv DRM_SPRD_DSI y
+
+          # DVFS dependency chain: SPRD_SOCID must be =y first
+          force_kv SPRD_SOCID y
+          force_kv UNISOC_IOMMU y
+          force_kv DVFS_APSYS_SPRD y
+
+          # Clock drivers for UD710 (DTB uses roc1-* compatibles)
+          force_kv SPRD_ROC1_CLK y
+
+          # PMIC chain: ADI(SPI) -> sc2730 MFD -> regulators
+          # eMMC vmmc-supply = LDO_VDDEMMCCORE from sc2730-regulator
+          force_kv MFD_SC27XX_PMIC y
+          force_kv REGULATOR_SC2730 y
+          # ---- v20: 把启动关键路径上所有 =m 改成内建 ----
+          # 根因: 本 workflow 只跑 `make Image dtbs`, 不编译任何 .ko; boot.img 里的
+          # ramdisk 又是 Magisk 打包的未压缩 cpio, 5.15 内核不认(rootfs image is not
+          # initramfs), 连 insmod 的机会都没有。所以 defconfig 里 135 个 =m 的驱动
+          # 全部等于不存在。
+          #
+          # (1) TEE -> keymaster -> vold -> FBE。这是 v19 的实际卡点:
+          #     [83.931] init: Service 'vendor.keymaster-3-0' (pid 177) exited with status 1
+          #     [84.043] init: SVC_EXEC pid 180 (vdc --wait cryptfs enablefilecrypto) waiting
+          #     [84.438] init: Could not find service hosting interface keymaster@3.0
+          #     AOSP 9 的 SVC_EXEC 没有超时, init 永久卡在 post-fs-data,
+          #     class main / late_start (zygote, surfaceflinger, adbd) 一个都不启动。
+          #     Unisoc 的 TEE 就是 Trusty(DT 里 sml-mem=Secure Monitor Layer,
+          #     tos-mem=Trusted OS, 分区表有 trustos/sml)。日志里搜 trusty 零命中。
+          force_kv TRUSTY y
+          force_kv TRUSTY_LOG y
+          force_kv TRUSTY_VIRTIO y
+          force_kv TRUSTY_VIRTIO_IPC y
+          #
+          # (2) ADB 链路。DT: soc/aon/usb@0x5fff0000 compatible="sprd,roc1-musb"
+          #     dr_mode="peripheral"(这是 ADB 那个口), usb-phy=<hsphy@20100000
+          #     compatible="sprd,roc1-phy">, extcon=<typec@380 nvmem cc_calib>。
+          #     typec 的 cc_calib 来自 efuse, efuse 是模块 -> typec 探不起来 ->
+          #     extcon 缺失 -> MUSB 检测不到插线。整条链都得内建。
+          force_kv USB_SPRD_UMS512_PHY y
+          force_kv USB_MUSB_HDRC y
+          force_kv USB_MUSB_SPRD y
+          force_kv USB_SPRD_DMA y
+          force_kv SPRD_EFUSE y
+          #
+          # (3) USB3 glue: 必须显式关掉, 不能留在 =m。这是 v25 的教训。
+          #     drivers/usb/musb/musb_sprd.c:200 是这样的:
+          #       #if IS_ENABLED(CONFIG_USB_DWC3_SPRD)
+          #       extern int dwc3_sprd_probe_finish(void);
+          #       #else
+          #       int dwc3_sprd_probe_finish(void) { return 1; }
+          #       #endif
+          #     IS_ENABLED() 对 =y 和 =m 都为真。所以"不强制、让它留在 defconfig
+          #     默认的 =m"是最坏组合: 声明走 extern 分支, 实体却因为我们从不编译
+          #     模块而不存在 -> vmlinux 链接期 undefined reference。
+          #     v25 就是这么挂的:
+          #       musb_sprd.o: in function `dwc3_sprd_driver_probe_finish':
+          #       musb_sprd.c:2088: undefined reference to `dwc3_sprd_probe_finish'
+          #     而 v24 把它设成 =y 又撞上下一层:
+          #       dwc3-sprd.o: undefined reference to `ptn38003a_mode_usb32_set'
+          #       (来自 CONFIG_SPRD_REDRIVER_PTN38003A=m)
+          #     显式关掉才是干净解: #else 的桩函数 return 1 让
+          #     while (!dwc3_sprd_probe_finish()) 立刻通过, musb 独立工作,
+          #     dwc3-sprd.c 整个不参与编译, ptn38003a 那条链一起消失。
+          #     同理 pamu3 也显式关掉(v22 它 =y 时要 sipa_pam_connect)。
+          #     ADB 不受影响: 它走 soc/aon/usb@0x5fff0000 "sprd,roc1-musb"
+          #     dr_mode="peripheral", 与 dwc3 无关。
+          # v43: 实机确认 stock DTB 的 usb3@20f00000 (dwc3) 是 okay，且 vendor 侧
+          # default.prop 写着 musb-hdrc.0.auto。修好 sc27xx_typec ("mode" 回退) 和
+          # sipa-sys ("reg-size" 回退) 后，把 DWC3 + MUSB 一起内建，同时显式关闭
+          # SPRD_REDRIVER_PTN38003A 与 SPRD_PAMU3 避免链接符号缺失。
+          force_kv USB_DWC3 y
+          force_kv USB_DWC3_DUAL_ROLE y
+          force_kv USB_DWC3_SPRD y
+          force_kv USB_DWC3_SPRD_CORE y
+          force_kv SPRD_ROC1_USB3_PHY y
+          force_kv EXTCON y
+          force_kv USB_ROLE_SWITCH y
+          force_kv SPRD_REDRIVER_PTN38003A n
+          force_kv SPRD_PAMU3 n
+          force_kv SPRD_USBM y
+          #
+          # (4) sipc@0 的 sprd,type="mbox" 需要 mailbox; sipc/spipe 报 -22 但
+          #     mbox provider 缺失是另一个独立问题。
+          force_kv SPRD_MBOX y
+          force_kv SPRD_DMA y
+          #
+          # (5) 外围: /dev/watchdog(watchdogd 报 No such file)、/dev/hw_random
+          #     (MixHwrngIntoLinuxRng 失败)、thermal HAL、systimer、调度器
+          force_kv SPRD_WATCHDOG_PMIC y
+          #
+          # ---- v35: /dev/watchdog 与 /dev/hw_random 的两个真实缺口 ----
+          # 实机日志(v34)里的两条:
+          #   watchdogd: Failed to open /dev/watchdog
+          #   init: /dev/hw_random not found        (以及 v26/v27 的
+          #       init: Command 'MixHwrngIntoLinuxRng' ... Failed to read
+          #             from /dev/hw_random: No such device)
+          # 已核实的源码依据(5.15 树 raw 抓取, 本地副本在 work/out_pkg/cfgprobe/):
+          #   drivers/watchdog/Makefile:94           obj-$(CONFIG_SPRD_WATCHDOG) += sprd_wdt.o
+          #   drivers/watchdog/Kconfig:969,971       config SPRD_WATCHDOG
+          #       depends on ARCH_SPRD || COMPILE_TEST && SPRD_WATCHDOG_PMIC
+          #   drivers/char/hw_random/Makefile:49     obj-$(CONFIG_HW_RANDOM_SPRD) += sprd_trng.o
+          #   drivers/char/hw_random/Kconfig:541,543 config HW_RANDOM_SPRD
+          #       depends on HW_RANDOM && ARCH_SPRD
+          # 为什么 v28 那次 force_kv 拉不起来: 当时只写了子项 HW_RANDOM_SPRD,
+          # 而 c8pro defconfig:342 明确是 "# CONFIG_HW_RANDOM is not set" ——
+          # 父框架关着, 子项 depends 不满足, 写进去那行被 olddefconfig 静默丢掉。
+          # 所以这次顺序必须是: 先 HW_RANDOM y, 再 HW_RANDOM_SPRD y。
+          # 上一行的 SPRD_WATCHDOG_PMIC(v28 起就是 y) 走的是 PMIC 侧 wdt;
+          # 我们 DTB 里 //soc/aon/watchdog@322f0000 是 AP 侧 wdt, 由 sprd_wdt.o
+          # (CONFIG_SPRD_WATCHDOG) 接管, 那才是 /dev/watchdog 的来源。
+          # 明确不加 CONFIG_HWMON: 两棵树的 drivers/hwmon/Makefile 里都没有任何
+          # sprd/sc27xx 条目(cfg_probe.py 的 needle 扫描 0 命中), 加了也没用。
+          force_kv SPRD_WATCHDOG y
+          force_kv HW_RANDOM y
+          force_kv HW_RANDOM_SPRD y
+          force_kv SPRD_THERMAL y
+          force_kv UNISOC_SOC_THERMAL y
+          force_kv SPRD_SYSTIMER y
+          #
+          # ---- v28: HW_RANDOM_SPRD / UNISOC_THERMAL_CTL 降级为建议项 ----
+          # v28 的 config 闸门抓到这两项 force_kv 拉不起来, 原因查清了:
+          #   config HW_RANDOM_SPRD
+          #       tristate "SPRD true random number generator support"
+          #       depends on HW_RANDOM && ARCH_SPRD
+          #       default HW_RANDOM
+          # 而 c8pro defconfig 里明确写着 "# CONFIG_HW_RANDOM is not set" —— 父框架
+          # 关着, 子项的 depends 不满足, force_kv 写进去的那行会被 olddefconfig
+          # 静默丢掉。这也顺带解释了 v26/v27 的
+          #   init: Command 'MixHwrngIntoLinuxRng' ... failed:
+          #         Failed to read from /dev/hw_random: No such device
+          # 旧基座里 CONFIG_HW_RANDOM_SPRD=m, 而我们从不 make modules, 所以 =m
+          # 等于没有(和 v25 的 dwc3、v18 的 binderfs 是同一个陷阱)。
+          # UNISOC_THERMAL_CTL 在旧基座里同样是 =m; c8pro 没有这一项, 它用
+          # SPRD_THERMAL_R5P0 + DEVFREQ_GOV_SPRD_VOTE + DEVFREQ_SPRD_DDR_DVFS
+          # 覆盖同一块功能, 而这三项在 c8pro 里都是 =y。
+          # 两项都不是启动阻塞项(init 打一条错误就往下走), 按 v21 的教训降级到
+          # WANT_Y 只报告不否决 —— 可选项不该有一票否决整个构建的权力。
+          #
+          # ---- v28: 撤销 v27 对调度器三项的恢复(我 v27 的判断是错的) ----
+          # v27 我把 UNISOC_SCHED / SCHED_WALT / UNISOC_SCHEDUTIL_GOV 加回 =y,
+          # 理由是"它们提供 schedtune cgroup"。v27 实测证明这个理由不成立:
+          #   cgroup: Unknown subsys name 'schedtune'          <- 仍然在
+          #   init: mount cgroup none /dev/stune ... failed    <- 仍然失败
+          # 拿 v27 的 System.map 一搜: schedtune / stune 符号**一个都没有**。
+          # 也就是说 UNISOC_SCHED 并不提供这个 cgroup 子系统。AOSP 里 schedtune
+          # 来自 CONFIG_SCHED_TUNE(kernel/sched/stune.c), 而**两份 defconfig 都没有它**,
+          # 连作者自己跑通的 C8Pro 也没有 —— 说明 Android 9 在缺 /dev/stune 时
+          # 只是丢掉任务分组(性能降级), init 打个错误就继续走, 并不是启动阻塞项。
+          # 既然加回来既没用又平白多一条 WALT 依赖链(v20 的链接失败就是它引的),
+          # 现在跟随 c8pro defconfig, 三项都不再强制, 交给 Kconfig 默认值。
+          #
+          # ---- v28: PowerVR Rogue GPU ----
+          # v27 实测: insmod /vendor/lib/modules/pvrsrvkm.ko 失败
+          #   pvrsrvkm: disagrees about version of symbol module_layout
+          #   finit_module ... failed: Exec format error
+          # 原厂那颗 .ko 是按 4.14.98 编的, vermagic 和 module_layout CRC 都跟
+          # 5.15.178 对不上, 必然加载不了 —— 这跟 DTB 一点关系都没有(设备树是
+          # 硬件说明书, 驱动是操作硬件的代码; 说明书再准, 内核里没有那段代码就
+          # 没有东西去绑定它)。没有 GPU, surfaceflinger 起不来。
+          #
+          # 这棵树里其实有完整的 Imagination DDK 源码: drivers/gpu/rogue/
+          # (Kconfig/Makefile/build/generated/hwdefs/include/kernel/services),
+          # 由 drivers/gpu/Makefile 的 obj-$(CONFIG_MITOCHODRIA_ROC1_PVR) += rogue/
+          # 挂进去, 但 default n 所以 sprd_udx710_defconfig 里没有它。
+          # 而 DT 侧和 vendor 用户态都是齐的:
+          #   //soc/mm/gpu@60000000  compatible = "sprd,rogue"     (我们与原厂逐字节同级)
+          #   //soc/gpu-clk          compatible = "sprd,roc1-gpu-clk"
+          #   /vendor/lib64/egl/libEGL_POWERVR_ROGUE.so        10,056 B
+          #   /vendor/lib64/egl/libGLESv2_POWERVR_ROGUE.so  1,693,848 B
+          # MITOCHODRIA_ROC1_PVR 的 Kconfig help 原文就是为这个场景写的:
+          #   "Built in so the factory vendor filesystem need not be changed to
+          #    replace its 4.14 module."
+          # 它的 depends 是 ARM64 && ARCH_SPRD && DRM=y && ION=y && ION_SPRD=y
+          #             && PM_DEVFREQ && DEVFREQ_GOV_SIMPLE_ONDEMAND
+          # 前两项和 DRM/PM_DEVFREQ/DEVFREQ_GOV_SIMPLE_ONDEMAND/SYNC_FILE 都已 =y,
+          # 但 ION / ION_SPRD 在我们原来那份 defconfig 里**根本不存在**, 所以这里
+          # 必须显式拉起来, 否则 depends 不满足, MITOCHODRIA_ROC1_PVR 会被静默丢掉。
+          force_kv ION y
+          force_kv ION_SPRD y
+          force_kv ION_SYSTEM_HEAP y
+          force_kv MITOCHODRIA_ROC1_PVR y
+          #
+          # ---- v28: 关掉 irqsoff_warn 刷屏(它还在破坏串口日志) ----
+          # v27 日志里 irqsoff_warn / preemptoff_warn 带完整栈回溯刷了几百行,
+          # System.map 里对应符号:
+          #   ffffffc008c24144 T irqsoff_warn
+          #   ffffffc008c24814 T preemptoff_warn
+          #   __initcall__kmod_irqsoff_warn__356_309_irqsoff_timing_init6
+          # 来源是 CONFIG_IRQSOFF_WARN=y —— sprd_udx710_defconfig 有, c8pro 没有。
+          # 而且它是**自我强化**的: 往 115200 波特的串口打印时 console_unlock
+          # 会长时间关中断(>30ms) -> 触发 irqsoff_warn -> 又打印一大段栈 ->
+          # 关中断更久 -> 触发更多告警。副作用就是 UART FIFO 溢出,
+          # 日志里出现乱码字节(实测抓到 "Q" "X.VK" "N m T129" 之类的错字)。
+          # 换基座之后它本来就不会被打开, 这里再显式钉成 n 并加闸门, 防止
+          # 以后 olddefconfig 因为别的依赖又把它带回来。
+          force_kv IRQSOFF_WARN n
+          #
+          # ---- v33: 关掉 preempt_latency_start 的整条编译链路 ----
+          # v32 实测 IRQSOFF_WARN 确实已经是 n(闸门过了才会构建成功), 但日志里
+          # 仍然每打一条 printk 就跟 5 行 preemptoff_warn 栈回溯, 而且很多行打印
+          # 两遍。init second stage 因此从 v19 的 8.19s 劣化到 28.27s, 慢 3.4 倍。
+          # 上面那段注释把 preemptoff_warn 归因给 IRQSOFF_WARN 是错的, 那是
+          # irqsoff_warn。preemptoff_warn 的真正门在 include/linux/preempt.h:192:
+          #   #if defined(CONFIG_DEBUG_PREEMPT) || defined(CONFIG_TRACE_PREEMPT_TOGGLE)
+          # 只有这个条件成立, 带延迟统计的 preempt_count_add/sub 才存在,
+          # trace_preempt_off -> preempt_latency_start 这条链才编译得进去。
+          # TRACE_PREEMPT_TOGGLE 是 hidden 符号, 由 PREEMPT_TRACER /
+          # IRQSOFF_TRACER / PROVE_LOCKING / DEBUG_PREEMPT select 上来。
+          # c8pro defconfig 里这些是 y:
+          #   STACK_TRACER IRQSOFF_TRACER PREEMPT_TRACER SCHED_TRACER FTRACE_SYSCALLS
+          # 关掉 PREEMPT_TRACER + IRQSOFF_TRACER 就抽掉了 TRACE_PREEMPT_TOGGLE 的
+          # 两个 select 来源; DEBUG_PREEMPT 一并关掉堵住 #if 的另一半;
+          # SCHED_TRACER / STACK_TRACER / FTRACE_SYSCALLS 顺手关掉砍日志量。
+          # 代价: 失去 ftrace 的抢占/中断延迟跟踪器 —— 本项目用不上。
+          # 预期: 日志量降到约 1/3, init second stage 回到 10s 以内。
+          # 注意 diag-strings 步骤会把 TRACE_PREEMPT_TOGGLE 的真实状态打出来,
+          # 万一 PROVE_LOCKING 之类还在选它, 那一轮就能看出来是谁。
+          force_kv PREEMPT_TRACER n
+          force_kv IRQSOFF_TRACER n
+          force_kv SCHED_TRACER n
+          force_kv STACK_TRACER n
+          force_kv FTRACE_SYSCALLS n
+          force_kv DEBUG_PREEMPT n
+          #
+          # ---- v34: 上面那一整套都没打中, 真正的开关是 CONFIG_PREEMPT_WARN ----
+          # v33 的 diag-strings 步骤把全树 grep 出来了, preemptoff_warn 是一个
+          # 独立的 Unisoc 驱动, 有自己的 Kconfig 符号, 跟 ftrace 的抢占跟踪器无关:
+          #   drivers/unisoc_platform/preemptirq_warn/preemptoff_warn.c:3:
+          #       #define pr_fmt(fmt) "preemptoff_warn: " fmt
+          #   drivers/unisoc_platform/preemptirq_warn/preemptoff_warn.c:122:
+          #       preemptoff_warn(cpu, preemptoff_ns);
+          #   drivers/unisoc_platform/preemptirq_warn/Makefile:2:
+          #       obj-$(CONFIG_PREEMPT_WARN) += preemptoff_warn.o
+          # 这个目录下是一对: irqsoff_warn 和 preemptoff_warn, 分别由
+          # CONFIG_IRQSOFF_WARN 和 CONFIG_PREEMPT_WARN 控制。
+          # v28 起 MUST_OFF 里只有 IRQSOFF_WARN 一个 —— 一对里只关了一半,
+          # 所以 v29~v33 五轮日志里 irqsoff_warn 确实没了, preemptoff_warn 却一直在刷。
+          # v33 关掉的 PREEMPT_TRACER/IRQSOFF_TRACER 是另一码事(它们管的是
+          # trace_preempt_off 这条 ftrace 链, v33 里 TRACE_PREEMPT_TOGGLE 已确认为
+          # not set), 对 preemptoff_warn 这个 printk 没有任何影响。
+          force_kv PREEMPT_WARN n
+          #
+          # ---- v28: 不再动 CONFIG_CMDLINE ----
+          # v27 我们重写 CONFIG_CMDLINE 去掉 kvm-arm.mode=protected 和
+          # cgroup_disable=pressure, 并且靠 CONFIG_CMDLINE_EXTEND=y 把自己的参数
+          # 拼在 uboot 参数之前(v26/v27 实测有效, 最终 cmdline 里 console=tty0
+          # 排在 console=ttyS1 之前, /dev/console 绑到串口)。
+          #
+          # 换到 c8pro defconfig 之后这套东西整体失去意义:
+          #   - 那份 defconfig 里**一条 CONFIG_CMDLINE* 都没有**, 走默认的
+          #     CMDLINE_FROM_BOOTLOADER, 此时 CONFIG_CMDLINE 会被完全忽略,
+          #     所以我们写进去的值根本不生效;
+          #   - 而那两个坏开关本来就只存在于旧基座 sprd_udx710_defconfig 的
+          #     CONFIG_CMDLINE="... kvm-arm.mode=protected cgroup_disable=pressure"
+          #     里。旧基座一换, 它们在源头就消失了, 不需要再"清理"。
+          #   - console=tty0 也没用了: c8pro 不开 FB_CORE / FRAMEBUFFER_CONSOLE,
+          #     tty0 只会是 "Console: colour dummy device 80x25", 屏幕上照样
+          #     看不到内核日志, 白白多注册一个 console。真正的显示通路是
+          #     DRM + sprd_panel + pwm-backlight, 那条链 v27 已经往前推进了一格。
+          #
+          # 结论: 让 uboot 的 cmdline 原样通过 —— 这正是原厂 Android 9 启动时
+          # 用的那条, 里面已经有我们需要的全部东西:
+          #   earlycon=sprd_serial,0x70100000,115200n8 console=ttyS1,115200n8
+          #   loglevel=7 init=/init root=/dev/mmcblk0p39 rootfstype=ext4 ro
+          #   rootwait androidboot.hardware=ud710_2h10 ...
+          # 少一个变量就少一个出错的地方。
+          #
+          # ---- v21: 显示链 ----
+          # 现场证据(v19 串口日志):
+          #   platform 20400000.dsi: Fixing up cyclic dependency with 20300000.dpu
+          #   platform 20400000.dphy: Fixing up cyclic dependency with 20400000.dsi
+          #   apsys_dvfs: dpu dvfs module registered
+          #   [drm] sprd_drm_probe()
+          #   [drm] backlight is not ready, panel probe deferred   <- 卡在这
+          # DSI/DPHY/DPU/DVFS 全都起来了, 只差背光设备。DTBO overlay 里:
+          #   //fragment/__overlay__/sprd_backlight
+          #     compatible = "pwm-backlight"        -> 需要 CONFIG_BACKLIGHT_PWM (defconfig 里 not set)
+          #     pwms = <&pwms 0 40000>              -> 需要 SPRD PWM provider (CONFIG_PWM_SPRD 是 =m)
+          #     pwm-names = "backlight"
+          #   __fixups__: pwms = "/fragment/__overlay__/sprd_backlight:pwms:0"
+          # 背光注册不了 -> panel 一直 deferred -> DRM 出不了 fbdev -> surfaceflinger 没有显示。
+          force_kv PWM_SPRD y
+          force_kv BACKLIGHT_PWM y
+          #
+          # 顺带解决"屏幕上看不到内核日志": v19 日志里是
+          #   Console: colour dummy device 80x25
+          #   printk: console [ramoops-1] enabled
+          #   printk: console [ttyS1] enabled
+          # 也就是内核只有 dummy console, 屏幕上滚动的字全部来自 u-boot 的 sprdfb
+          # 文字控制台(所有 [sprdfb] 行都在 printk: bootconsole 之前)。
+          # 要内核自己往屏幕输出, 需要 DRM fbdev 仿真 + fbcon。
+          #
+          # v21 实测: 这两项被 olddefconfig 丢掉了 —— 这棵树里 CONFIG_FB /
+          # CONFIG_FB_CORE 都不存在, FRAMEBUFFER_CONSOLE 依赖 FB, 而
+          # CONFIG_EXPERT=y 又让 DRM_FBDEV_EMULATION 的
+          # "select FRAMEBUFFER_CONSOLE if !EXPERT" 不生效。
+          # 所以先把 FB 打开, 而且这三项一律按"建议项"处理(WANT_Y), 不作硬性要求:
+          # 屏幕日志是锦上添花, 不该因为它挡掉整轮编译。
+          force_kv FB y
+          force_kv DRM_FBDEV_EMULATION y
+          force_kv FRAMEBUFFER_CONSOLE y
+          #
+          # ---- v28: 撤掉 console=tty0 的追加 ----
+          # 原来这段靠 CONFIG_CMDLINE_EXTEND=y 把自己的 console=tty0 拼在 uboot 的
+          # console=ttyS1 之前, 让 printk 两边都送而 /dev/console 仍绑串口。
+          # v26/v27 实测确实生效(printk: console [tty0] enabled)。
+          # 但换基座后: (1) c8pro defconfig 没有任何 CONFIG_CMDLINE*, 走
+          # CMDLINE_FROM_BOOTLOADER, 写进去也不生效; (2) c8pro 不开 FB_CORE /
+          # FRAMEBUFFER_CONSOLE, tty0 只会是 "Console: colour dummy device 80x25",
+          # 屏幕上照样什么都看不到, 只是白多注册一个 console。
+          # 所以整段删掉。上面那三条 FB、DRM_FBDEV_EMULATION、
+          # FRAMEBUFFER_CONSOLE 保留, 它们只在建议项(WANT_Y)里报告, 不再有一票否决权
+          # —— v21 那轮的教训就是"可选项不该有权否掉整个构建"。
+          # ---- v36: 把 1.11 代的 RGX 固件内嵌进内核 ----
+          # 实机(v34)这条错误链是 UI 起不来的唯一原因:
+          #   PVR_K: RGX Firmware image 'rgx.fw.24.50.208.504' loaded
+          #   PVR_K:(Error): RGXGetFWImageAllocSize: FW info version mismatch
+          #                  (expected: 1, found: 33554432)
+          #   -> InitFirmware failed -> RGXInit failed -> PVRSRVDeviceInitialise failed
+          #   -> 永久刷屏 "Driver already in bad state. Device open failed."
+          #   -> vendor.hwcomposer-2-1 exited with status 1
+          #   -> surfaceflinger received signal 11 -> init 每 ~20s 重启 zygote
+          # 根因是 DDK 代次错位, 不是字节序也不是有人改坏了代码:
+          #   出厂 KMD /vendor/lib/modules/pvrsrvkm.ko = rogueddk 1.10@5665109,
+          #     它的 RGXGetFWImageAllocSize 只有 420 字节, 5 个入参里连固件大小都没有,
+          #     layout 表是编译期硬编码在 .data+0xc138 的 8x24 字节静态表,
+          #     根本不读固件尾部那 4K; 反汇编里 rev/rev16/rev32 出现 0 次。
+          #     整个 .ko 的 .debug_str 里搜不到 RGX_FW_INFO_HEADER / FW_INFO_VERSION,
+          #     .rodata 里搜不到 "FW info version mismatch"。
+          #   我们这棵树 drivers/gpu/rogue = 1.11@5516664, 改成从
+          #     filesize-4096 读 RGX_FW_INFO_HEADER 并要求 ui32InfoVersion==1
+          #     (rgxfwimageutils.c:804/:810/:812, FW_INFO_VERSION 在 rgx_fw_info.h:103)。
+          #   出厂 blob 尾部 0x158000 那 4096 字节里只有 8 个非零字节
+          #     (00 00 00 02 | 00 00 00 07 | 00 00 00 18 | 00 d0 01 f8 | 35 30 00 00),
+          #     小端读第一个 u32 = 0x02000000 = 33554432, 与日志逐位吻合;
+          #     7x24=168 字节的 layout table 位置全是 0 —— 表根本不存在,
+          #     所以做任何 be32_to_cpu 换序都救不了, 只会在 :869 的
+          #     psOutEntry->eType < FW_CODE 处失败。
+          # 修法: 用同一 BVNC(24.50.208.504) 的 1.11 代 blob, 它带合法的 v1 trailer
+          #   (InfoVersion=1 HeaderLen=32 EntryNum=6 EntrySize=24
+          #    ui64BVNC=0x0018003200d001f8 == rgx_bvnc_table_km.h:318),
+          #   6 条 layout entry 齐全, 能过 :810/:819/:828/:837 和 :869-890 全部校验。
+          #   来源 Evarentha/android_vendor_iflytek_iclass_c8pro 的
+          #   prebuilts/vendor/firmware/rgx.fw.signed.24.50.208.504
+          #   (131072 字节, sha256 5012a5e01bdd381f021e6c799a7c834f7326a1485855ba678317f08382b0b363),
+          #   已作为二进制存进本仓库 .github/kernel/, 免得 CI 再去跨仓库拉。
+          # 为什么内嵌而不是塞 ramdisk: drivers/base/firmware_loader/main.c:810 的
+          #   fw_get_builtin_firmware() 在 _request_firmware_prepare() 里排在
+          #   fw_get_filesystem_firmware() 之前, 内建固件优先于一切文件系统路径;
+          #   而 fw_path[] (main.c:471-491) 里 /vendor/firmware 排在 /lib/firmware 前面,
+          #   往 boot ramdisk 塞 /lib/firmware/rgx.fw.* 抢不过 vendor 那份。
+          # 文件名必须是 rgx.fw.24.50.208.504 (不带 .signed): rgxinit.c:1369 的
+          #   _GetFWFileName() 用 RGX_FW_FILENAME 拼 BVNC, 本树 RGX_FW_FILENAME="rgx.fw",
+          #   rgxfwload.c:240 的 VerifyFirmware() 是 return true 空实现。
+          mkdir -p firmware
+          cp ../.github/kernel/rgx.fw.24.50.208.504 firmware/rgx.fw.24.50.208.504
+          ls -l firmware/rgx.fw.24.50.208.504
+          sha256sum firmware/rgx.fw.24.50.208.504
+          test "$(sha256sum firmware/rgx.fw.24.50.208.504 | cut -d' ' -f1)" \
+               = "5012a5e01bdd381f021e6c799a7c834f7326a1485855ba678317f08382b0b363" \
+            || { echo "!! rgx firmware sha256 mismatch"; exit 1; }
+          force_kv FW_LOADER y
+          force_kv EXTRA_FIRMWARE '"rgx.fw.24.50.208.504"'
+          # The Kconfig default is /lib/firmware. The builtin Makefile resolves
+          # a relative path against $(srctree), not against O=out.
+          scripts/config --file out/.config --set-str EXTRA_FIRMWARE_DIR firmware
+          # ---- v37 诊断档 --------------------------------------------------
+          # 目标: 抓"第一次非法写/UAF"的调用栈, 同时必须能塞进 35 MiB boot 分区。
+          #
+          # 体积硬约束(实测 boot_v35 头 + 分区表):
+          #   分区 36700160 - header 2048 - ramdisk 300736 - AVB footer 4096
+          #   => Image 上限 ~36388864 字节(34.7 MiB)
+          #   当前非 KASAN Image = 31612936, 余量只有 ~4.78 MiB (+15%)
+          #   全量 KASAN Image   = 60839944, 超 24.4 MiB, 绝对放不下
+          #
+          # 为什么不用"选择性 KASAN"(全局关插桩、只对可疑目录开):
+          #   KASAN 只在**访问点**检查(编译器插入的 shadow check / __asan_storeN)。
+          #   未插桩的函数写穿对象尾部时: 写入时不报; free 时
+          #   ____kasan_slab_free() 也只做 nearest_obj 合法性 + 重复 free 判定,
+          #   **从不校验红区内容**。所以选择性插桩抓不到外部写入者, 纯属浪费一轮。
+          #
+          # 因此用 KFENCE: guard page 缺页机制, 与插桩完全无关。
+          #   arch/arm64/mm/fault.c:405 -> mm/kfence/core.c:950 kfence_handle_page_fault()
+          #   能抓: 对象末尾之后的越界写(OOB) / use-after-free / invalid free
+          #   报告走 pr_err, **不触发 panic_on_oops**, 不会自己重启, 报告能完整落串口
+          #   抓不到: slab 元数据损坏、vmalloc 越界、>PAGE_SIZE 分配、DMA 直接写
+          #
+          # 另保留 defconfig 本来就有的 SLUB_DEBUG_ON=y(含 SLAB_RED_ZONE),
+          # 它在 free 时做全量越界校验, 无栈但覆盖面大, 与 KFENCE 互补。
+          #
+          # 注意 Image 不含 .bss(objcopy 只导 PT_LOAD 的已初始化部分),
+          # 所以 kfence_metadata[] 只吃 RAM 不吃 Image 体积, NUM_OBJECTS 可以给大。
+          # 档位由仓库里的 .github/kernel/diag_profile 决定(单行文本):
+          #   kfence = 诊断内核(KFENCE + SLUB redzone), 体积必须 < 36.3MB, 可直刷
+          #   none   = 量产档, 不带任何检测器
+          #   kasan  = 全量 KASAN, 60.8MB, 只作离线产物, 刷不进去, 不要用
+          # 不用 workflow_dispatch inputs: 那种语法一旦写错, GitHub 会直接判
+          # workflow 无效, 连 job 都不创建(v37 第一次推送就是这样白丢一轮)。
+          PROFILE=$(tr -d ' \t\r\n' < ../.github/kernel/diag_profile 2>/dev/null || true)
+          [ -n "$PROFILE" ] || PROFILE=kfence
+          echo "=== diagnostic profile: $PROFILE ==="
+          case "$PROFILE" in
+            kfence)
+              force_kv KFENCE y
+              # 单位 ms。默认 100。给 10 => 约每 10ms 采一个分配, 67s 启动期约 6700 次
+              # 采样机会, 池子 1023 个对象够摊开, 不会在早期就被长寿对象占满。
+              force_kv KFENCE_SAMPLE_INTERVAL 10
+              # 每对象 2 页(1 对象页 + 1 guard 页) => 1023*2*4K = 8 MiB RAM, 4GB 无压力
+              force_kv KFENCE_NUM_OBJECTS 1023
+              force_kv SLUB_DEBUG y
+              force_kv SLUB_DEBUG_ON y
+              force_kv DEBUG_LIST y
+              force_kv STACKTRACE y
+              force_kv PANIC_ON_OOPS y
+              force_kv PSTORE_RAM y
+              force_kv KASAN n
+              ;;
+            kasan)
+              # 仅作离线产物, 刷不进去(60.8MB > 34.7MB), 不要拿去打包 boot
+              force_kv KASAN y
+              force_kv KASAN_GENERIC y
+              force_kv KASAN_HW_TAGS n
+              force_kv STACKDEPOT y
+              force_kv SLUB_DEBUG y
+              ;;
+            none)
+              force_kv KASAN n
+              force_kv KFENCE n
+              ;;
+            *)
+              echo "!! unknown profile: $PROFILE"; exit 1
+              ;;
+          esac
+          # GCC 11 is stricter on format warnings; don't let them fail the build
+          force_kv WERROR n
+
+          # ---- v45: 只保留开机必需, 其余全部关掉 ----
+          # 实机 日志_009 已确认: eMMC/数据显示/GPU/SurfaceFlinger/hwcomposer/adbd
+          # 全部正常, system_server 起来后在跑首次 dex2oat。剩下的都是噪音与无谓风险。
+          # 1) HARDENED_USERCOPY 在 ueventd 遍历 sysfs 时会偶发误报
+          #    "usercopy: Kernel memory exposure attempt ... kernel BUG at mm/usercopy.c:99"
+          #    (日志_008 就是被它 39s 打死), 直接关掉。
+          force_kv HARDENED_USERCOPY n
+          # 2) 传感器 hub: 一直刷 "sprd-sensorhub: nread=-19" 且要 SIPX 通道, 关掉。
+          force_kv SPRD_SENSOR_HUB n
+          force_kv MITOCHODRIA_SENSOR_HUB_LEGACY n
+          # 3) 音频功放 aw87xxx(-22), 不影响开机
+          force_kv SND_SOC_AW87XXX n
+          # 4) 多余充电器 eta6937(-110)
+          force_kv CHARGER_ETA6937 n
+          # 5) WCN/WiFi/BT/FM: 用户明确不需要
+          force_kv WCN_INTEG n
+          force_kv UNISOC_WCN_BSP n
+          force_kv CFG80211 n
+          force_kv RFKILL n
+
+          # 6) sysdump / last_kmsg 保持开启 —— sipc.c 直接调用
+          #    sysdump_callback_register/unregister，关掉 SPRD_SYSDUMP 会
+          #    vmlinux 链接失败（已实测）。那块 128 KiB 缓冲的 WC 别名踩 slab
+          #    的问题已经在 last_kmsg.c 源码里修掉（自己 __get_free_pages +
+          #    只用线性映射，不再 SetPageReserved / vmap），不需要关配置。
+
+          # ---- v58: v57 的那批调试 force_kv 已全部删除 ----
+          # v57 在这里钉了 DEBUG_KERNEL / MAGIC_SYSRQ / MAGIC_SYSRQ_SERIAL /
+          # KGDB / KGDB_KDB / KGDB_SERIAL_CONSOLE / KDB_KEYBOARD=n /
+          # DEBUG_INFO / DETECT_HUNG_TASK, 实机结果: 音频 IPC 通了, 但 eMMC 消失。
+          # 原因链: 'sprd-adi 32100000.spi: no hardware spinlock supplied' ->
+          # 'sc27xx-pmic spi4.0: alloc sprd-pmic-spi fail' -> 'probe of spi4.0
+          # failed with error -1' -> 没有 regulator -> SDIO 不 probe -> 无 mmcblk0。
+          # 这批配置改动了 initcall/probe 顺序与内存布局(KGDB/KDB 引入自己的
+          # 初始化路径, DEBUG_INFO 改变布局), ADI 因此没拿到 hwspinlock。
+          # 所以本版把它们整段撤掉, 回到 v56 的配置面: defconfig 原本就有的
+          # MAGIC_SYSRQ / DEBUG_INFO / DETECT_HUNG_TASK 保持原样, 既不 force 也不 n。
+
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out olddefconfig
+
+          echo "=== diagnostic config check ($PROFILE) ==="
+          case "$PROFILE" in
+            kfence)
+              grep -Fxq 'CONFIG_KFENCE=y' out/.config || { echo '!! KFENCE missing'; exit 1; }
+              grep -E '^CONFIG_KFENCE' out/.config
+              grep -Fxq 'CONFIG_SLUB_DEBUG_ON=y' out/.config || { echo '!! SLUB_DEBUG_ON missing'; exit 1; }
+              grep -Fxq 'CONFIG_PANIC_ON_OOPS=y' out/.config || { echo '!! PANIC_ON_OOPS missing'; exit 1; }
+              grep -Fxq 'CONFIG_STACKTRACE=y' out/.config || { echo '!! STACKTRACE missing'; exit 1; }
+              if grep -Fxq 'CONFIG_KASAN=y' out/.config; then
+                echo '!! KASAN leaked into the kfence profile (size blowup)'; exit 1
+              fi
+              ;;
+            kasan)
+              grep -Fxq 'CONFIG_KASAN=y' out/.config || { echo '!! KASAN missing'; exit 1; }
+              grep -Fxq 'CONFIG_KASAN_GENERIC=y' out/.config || { echo '!! KASAN_GENERIC missing'; exit 1; }
+              grep -Fxq 'CONFIG_STACKDEPOT=y' out/.config || { echo '!! STACKDEPOT missing'; exit 1; }
+              ;;
+          esac
+          echo "OK($PROFILE)"
+
+          # ---- v58: v57 的调试项落地报告随之删除(它报告的符号已不再 force) ----
+
+          # v36 硬闸门: EXTRA_FIRMWARE 是字符串项, olddefconfig 有可能像 v28 的
+          # HW_RANDOM_SPRD 那样把它静默丢掉。这一项是本次构建的全部目的,
+          # 所以它有一票否决权(和"可选项不该否掉整个构建"的原则不冲突)。
+          echo "=== EXTRA_FIRMWARE check (v36) ==="
+          grep -E '^CONFIG_(FW_LOADER|EXTRA_FIRMWARE)' out/.config || true
+          if ! grep -Fxq 'CONFIG_FW_LOADER=y' out/.config ||
+             ! grep -Fxq 'CONFIG_EXTRA_FIRMWARE="rgx.fw.24.50.208.504"' out/.config ||
+             ! grep -Fxq 'CONFIG_EXTRA_FIRMWARE_DIR="firmware"' out/.config ||
+             [ ! -r firmware/rgx.fw.24.50.208.504 ]; then
+            echo "!! The built-in RGX firmware configuration or staged file is missing"
+            exit 1
+          fi
+          echo "OK(EXTRA_FIRMWARE)"
+
+          echo "=== config check ==="
+          fail=0
+          # 必须内建的项: 我们不编译模块, =m 等于没有
+          REQ_Y="ANDROID_BINDER_IPC PSI UNISOC_DISP DRM_SPRD_DPU0 DRM_SPRD_DSI UNISOC_IOMMU SPRD_SOCID DVFS_APSYS_SPRD SPRD_ROC1_CLK MFD_SC27XX_PMIC REGULATOR_SC2730"
+          REQ_Y="$REQ_Y TRUSTY TRUSTY_LOG TRUSTY_VIRTIO TRUSTY_VIRTIO_IPC"
+          REQ_Y="$REQ_Y USB_SPRD_UMS512_PHY USB_MUSB_HDRC USB_MUSB_SPRD USB_SPRD_DMA SPRD_EFUSE"
+          REQ_Y="$REQ_Y USB_DWC3 USB_DWC3_DUAL_ROLE USB_DWC3_SPRD USB_DWC3_SPRD_CORE SPRD_ROC1_USB3_PHY EXTCON USB_ROLE_SWITCH"
+          REQ_Y="$REQ_Y SPRD_USBM"
+          REQ_Y="$REQ_Y SPRD_MBOX SPRD_DMA SPRD_WATCHDOG_PMIC"
+          REQ_Y="$REQ_Y SPRD_THERMAL UNISOC_SOC_THERMAL SPRD_SYSTIMER"
+          REQ_Y="$REQ_Y PWM_SPRD BACKLIGHT_PWM"
+          REQ_Y="$REQ_Y ION ION_SPRD ION_SYSTEM_HEAP MITOCHODRIA_ROC1_PVR"
+          for k in $REQ_Y; do
+            if grep -q "^CONFIG_$k=y" out/.config; then
+              echo "  OK  CONFIG_$k=y"
+            elif grep -q "^CONFIG_$k=m" out/.config; then
+              echo "  !!  CONFIG_$k=m  (必须是 y, 我们不编译模块)"; fail=1
+            else
+              echo "  !!  CONFIG_$k 未设置 (符号名不对, 或被依赖/可见性卡掉)"; fail=1
+            fi
+          done
+          # 建议项: 只报告, 不 fail。v21 的教训就是把可选项放进硬性清单,
+          # 结果 FB/fbcon 依赖不满足, 白跑一轮编译。
+          # v29: 每项带自己的原因。原来这里对所有项都硬编码"屏幕看不到内核日志",
+          # 降级 HW_RANDOM_SPRD / UNISOC_THERMAL_CTL 之后那句话就变成误导性输出了
+          # (v29 日志里真的打印了 "CONFIG_HW_RANDOM_SPRD 未设置 -> 屏幕看不到内核日志")。
+          WANT_Y="FB FB_CORE DRM_FBDEV_EMULATION FRAMEBUFFER_CONSOLE HW_RANDOM_SPRD UNISOC_THERMAL_CTL"
+          want_why() {
+            case "$1" in
+              FB|FB_CORE|DRM_FBDEV_EMULATION|FRAMEBUFFER_CONSOLE)
+                echo "屏幕上看不到内核日志(fbcon), 不影响启动" ;;
+              HW_RANDOM_SPRD)
+                echo "init 的 MixHwrngIntoLinuxRng 会失败, 不影响启动" ;;
+              UNISOC_THERMAL_CTL)
+                echo "少一层 thermal 控制; c8pro 用 SPRD_THERMAL_R5P0 + DEVFREQ 覆盖" ;;
+              *) echo "非启动必需" ;;
+            esac
+          }
+          for k in $WANT_Y; do
+            if grep -q "^CONFIG_$k=y" out/.config; then
+              echo "  OK(建议项)  CONFIG_$k=y"
+            elif grep -q "^CONFIG_$k=m" out/.config; then
+              echo "  --(建议项)  CONFIG_$k=m  -> $(want_why $k); 且我们不编模块, =m 等于没有"
+            else
+              echo "  --(建议项)  CONFIG_$k 未设置 -> $(want_why $k)"
+            fi
+          done
+          # binderfs 必须是关的: 开着就不会生成静态 /dev/binder
+          if grep -q "^CONFIG_ANDROID_BINDERFS=y" out/.config; then
+            echo "!! ANDROID_BINDERFS 还是 y —— Android 9 拿不到 /dev/binder"; fail=1
+          fi
+          # 必须是"完全关闭"的项。注意 =m 不等于关闭!
+          # IS_ENABLED(CONFIG_X) 对 =y 和 =m 都为真, 而我们从不编译模块,
+          # 所以 =m 会让引用方走 extern 分支却拿不到实体, 链接期才炸。
+          # v25 就是这么挂的(USB_DWC3_SPRD 留在默认的 =m)。
+          # IRQSOFF_WARN 加进这个列表的原因不同: 它不是链接问题, 而是它打开后
+          # 会在 115200 串口上刷 irqsoff_warn/preemptoff_warn 带栈回溯, 形成
+          # "关中断->告警->打印->关中断更久" 的自我强化循环, 并且把 UART FIFO
+          # 打到溢出、在日志里产生乱码字节。换到 c8pro defconfig 后它本不该出现,
+          # 这里钉死并加闸门, 防止 olddefconfig 因别的依赖把它带回来。
+          MUST_OFF="SPRD_REDRIVER_PTN38003A SPRD_PAMU3 IRQSOFF_WARN"
+          # v33: 前四个是链接期问题(=m 会让 IS_ENABLED 为真但实体不存在)。
+          # 后五个纯粹是为了抽掉 TRACE_PREEMPT_TOGGLE 的 select 来源, 理由见
+          # config 步骤里 force_kv PREEMPT_TRACER 那段的注释。它们都是带 prompt
+          # 的可见符号, 没有别的东西 select 它们, 钉死 n 之后 olddefconfig 不会
+          # 带回来, 所以放进闸门是安全的。
+          MUST_OFF="$MUST_OFF PREEMPT_TRACER IRQSOFF_TRACER SCHED_TRACER STACK_TRACER FTRACE_SYSCALLS"
+          # v34: PREEMPT_WARN 才是 preemptoff_warn 刷屏的真凶, 理由见 config 步骤里
+          # force_kv PREEMPT_WARN 那段注释。它和 IRQSOFF_WARN 是同一个目录下的
+          # 一对开关, 而 IRQSOFF_WARN 从 v28 起就在列表里, PREEMPT_WARN 漏了五轮。
+          MUST_OFF="$MUST_OFF PREEMPT_WARN"
+          for k in $MUST_OFF; do
+            if grep -q "^CONFIG_$k=" out/.config; then
+              v=$(grep "^CONFIG_$k=" out/.config | head -1)
+              echo "  !!  $v   (必须完全关闭; =m 会让 IS_ENABLED 为真但实体不存在)"; fail=1
+            else
+              echo "  OK(关闭)  CONFIG_$k is not set"
+            fi
+          done
+          # ---- v33: 只报告, 不判死 ----
+          # TRACE_PREEMPT_TOGGLE 是 hidden 符号, 由 PREEMPT_TRACER /
+          # IRQSOFF_TRACER / PROVE_LOCKING / DEBUG_PREEMPT select 上来。前两个和
+          # 最后一个已经被 force_kv 钉成 n, 但如果 PROVE_LOCKING 之类的还在选它,
+          # 闸门就会白判死一次 40 分钟的构建 —— 那种情况宁可拿到一个还带刷屏的
+          # 内核, 也不要什么都拿不到。所以这里只打印实际状态。
+          echo "  --- preempt_latency_start 的编译条件 (advisory, 不判死) ---"
+          for k in TRACE_PREEMPT_TOGGLE DEBUG_PREEMPT PREEMPT_COUNT PROVE_LOCKING LOCKDEP PROVE_RCU; do
+            v=$(grep "^CONFIG_$k=" out/.config | head -1)
+            if [ -n "$v" ]; then echo "    开着: $v"; else echo "    关闭: CONFIG_$k is not set"; fi
+          done
+          # 静态设备名必须还是这三个
+          if ! grep -q '^CONFIG_ANDROID_BINDER_DEVICES="binder,hwbinder,vndbinder"' out/.config; then
+            echo "!! ANDROID_BINDER_DEVICES 不对"; fail=1
+          fi
+          # ---- v29: cmdline 闸门修正(v28 那版是我写错了) ----
+          # v28 我要求 CONFIG_CMDLINE_FROM_BOOTLOADER=y, CI 报:
+          #   !! 不是 CMDLINE_FROM_BOOTLOADER, CONFIG_CMDLINE 可能顶掉 uboot 的参数
+          #     CONFIG_CMDLINE 相关行:
+          #   CONFIG_CMDLINE=""
+          # 原因在 arch/arm64/Kconfig —— 那个三选一的 choice 是有条件的:
+          #   choice
+          #       prompt "Kernel command line type" if CMDLINE != ""
+          #       depends on CMDLINE != ""
+          #   config CMDLINE_FROM_BOOTLOADER / CMDLINE_EXTEND / CMDLINE_FORCE
+          #   endchoice
+          # 所以 CONFIG_CMDLINE="" 时整个 choice 不可见, 三个符号一个都不会写进
+          # .config。而 arm64 的 setup.c 在既没有 EXTEND 也没有 FORCE 时只用
+          # boot_command_line —— 正是我们要的"uboot 参数原样通过"。
+          # 正确的不变量因此是: CONFIG_CMDLINE 必须为空; 若非空则必须 EXTEND=y,
+          # 否则它会**顶掉**而不是追加 uboot 给的 root=/dev/mmcblk0p39、
+          # androidboot.hardware=ud710_2h10、console=ttyS1,115200n8, 直接起不来
+          # 而且串口也没输出, 极难排查。
+          cmdline_val=$(sed -n 's/^CONFIG_CMDLINE="\(.*\)"$/\1/p' out/.config | head -1)
+          echo "  CONFIG_CMDLINE 值: [${cmdline_val}]"
+          if [ -z "$cmdline_val" ]; then
+            echo "  OK  CONFIG_CMDLINE 为空 -> arm64 的 choice 不可见, 只用 uboot 的 cmdline"
+          elif grep -q '^CONFIG_CMDLINE_EXTEND=y' out/.config; then
+            echo "  OK  CONFIG_CMDLINE 非空且 CMDLINE_EXTEND=y -> 追加在 uboot 参数之前"
+          else
+            echo "!! CONFIG_CMDLINE 非空却不是 CMDLINE_EXTEND=y, 会顶掉 uboot 的 root=/androidboot.*/console= 参数"; fail=1
+          fi
+          echo "  CONFIG_CMDLINE 相关行:"
+          grep '^CONFIG_CMDLINE' out/.config || echo "    (无)"
+          for bad in 'kvm-arm.mode=protected' 'cgroup_disable=pressure'; do
+            if grep -q "^CONFIG_CMDLINE=.*$bad" out/.config; then
+              echo "!! CONFIG_CMDLINE 里还有 $bad"; fail=1
+            else
+              echo "  OK(无此开关)  $bad"
+            fi
+          done
+          [ $fail -eq 0 ] || exit 1
+          echo "=== release ==="
+          make -s ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out kernelrelease
+
+      - name: build
+        run: |
+          set -o pipefail
+          cd linux
+          export CCACHE_DIR="$HOME/.ccache"
+          # Force rebuild of patched files (ccache would reuse stale objects)
+          rm -f out/drivers/clk/sprd/roc1-clk.o out/drivers/clk/sprd/common.o
+          rc=0
+          make -j"$(nproc)" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out \
+            CC="ccache aarch64-linux-gnu-gcc" Image dtbs 2>&1 | tee /tmp/build.log | tail -5 || rc=$?
+          echo "=== build pipeline exit code: $rc ==="
+          echo "===== undefined reference (全部, 不截断) ====="
+          # v22/v24 各暴露一个 undefined reference 就白跑一轮 35 分钟, 因为原来的
+          # grep 模式(error:|Error [0-9]+|fatal:)根本不含 "undefined reference",
+          # 而且 tail -40 会截断。GNU ld 一次会报出全部未解析符号, 这里必须全打出来,
+          # 让一次失败就能给出完整依赖图, 而不是一个符号一轮。
+          grep -nE "undefined reference|multiple definition" /tmp/build.log | sed 's/^/  /' || echo "  (none)"
+          echo "===== 其它编译/链接错误 ====="
+          grep -nE "error:|Error [0-9]+|fatal:|No rule to make" /tmp/build.log | tail -80 || echo "  (none)"
+          if [ "$rc" != "0" ]; then exit "$rc"; fi
+          echo "===== artifacts ====="
+          ls -lh out/arch/arm64/boot/Image
+          ls -lh out/arch/arm64/boot/dts/sprd/ud710-2h10.dtb
+          # ---- v37 体积硬闸门 ------------------------------------------------
+          # 以前没有任何体积检查, 于是出了一版 60839944 字节的 KASAN Image,
+          # 打包时才发现放不进 35 MiB boot 分区, 白跑一轮。
+          # 这里直接在构建阶段失败, 让"产物不可刷"这件事在 CI 里就暴露。
+          IMG_BYTES=$(stat -c%s out/arch/arm64/boot/Image)
+          IMG_LIMIT=36300000   # 36388864 上限再留 88KB 余量
+          echo "Image bytes: $IMG_BYTES   limit: $IMG_LIMIT   (boot part 36700160)"
+          if [ "$IMG_BYTES" -gt "$IMG_LIMIT" ]; then
+            echo "!! Image $IMG_BYTES 字节放不进 35 MiB boot 分区(上限约 36388864)"
+            echo "!! 这个产物不可刷, 拒绝出包。请降低诊断档开销或改 profile=none"
+            exit 1
+          fi
+          echo "OK(size): 还能再大 $((IMG_LIMIT - IMG_BYTES)) 字节"
+          # ---- 补丁是否真的进了二进制 ----------------------------------------
+          # 体积相同不代表补丁生效(段对齐会吸收小改动), 所以直接查 Image 里的
+          # 格式串 —— 字符串不会被内联优化掉, 比查 System.map 符号可靠
+          # (ud710_pte_page_diag 是 static, 可能被内联而没有独立符号)。
+          echo "=== patch presence check (strings in Image) ==="
+          for s in 'UDPTE: addr=' 'EXT4SZ: CORRUPT node' 'UD710v42: reserved uboot window' 'UD710v43: sprd_drm card0 ready' 'UD710v43: Initializing CustomIPI irq domain' 'UD710v44: sc27xx-typec' 'UD710v45: audio sipc not ready' 'UD710v48: real sound@0 failed' 'UD710v48: mailbox probed' 'UD710v49: dwc3 not ready' 'UD710v49: last_kmsg owns' 'UD710v59: sysdump disabled, ignoring minidump_save_extend_information' 'UD710v60: ignoring surface mode' 'UD710v60: trusty-log contiguous' 'UD710v60: fgu calib_resist' 'UD710v60: vchg using USB2 phy fallback' 'UD710v60: optional charger'; do
+            if grep -aq -- "$s" out/arch/arm64/boot/Image; then
+              echo "  OK    $s"
+            else
+              echo "  !! MISSING from Image: $s  (补丁没进二进制)"
+              exit 1
+            fi
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+
+          name = "rgx.fw.24.50.208.504"
+          image = Path("out/arch/arm64/boot/Image").read_bytes()
+          firmware = (Path("firmware") / name).read_bytes()
+          if name.encode("ascii") + b"\0" not in image or firmware not in image:
+              raise SystemExit("!! Kernel Image does not contain the staged RGX firmware and lookup name")
+          print(f"OK: {name} and all {len(firmware)} firmware bytes are embedded in Image")
+          PY
+          echo "===== binder 路径校验(v18 翻车的地方, 必须过) ====="
+          # binderfs 一旦编译进来, 静态 /dev/binder 就一定不会生成, Android 9 必挂。
+          # 用 binderfs_fill_super 作判据(比 init_binder_device 可靠: 后者是 static
+          # __init 函数, 可能被内联进 binder_init 而不出现在 System.map 里)。
+          if grep -q 'binderfs_fill_super' out/System.map; then
+            echo "!! binderfs 仍被编译进内核 -> 静态 binder 不会生成"; exit 1
+          fi
+          echo "OK: System.map 无 binderfs 符号 -> 走静态 /dev/binder 路径"
+          echo "--- binder 相关符号(前20条) ---"
+          grep -i binder out/System.map | head -20 || true
+          echo "===== v20 内建驱动符号校验 ====="
+          # 硬失败只看 trusty: 它是 v19 的实际卡点(keymaster 起不来 -> vold FBE
+          # 卡死 -> init 永久停在 post-fs-data)。其余项只打印计数作诊断,
+          # 避免符号命名猜错导致白跑一轮。
+          if ! grep -qi 'trusty' out/System.map; then
+            echo "!! System.map 里没有任何 trusty 符号 -> TEE 通道不存在"; exit 1
+          fi
+          echo "OK: trusty 已内建"
+          for kw in trusty musb sprd_efuse sprd_mbox pamu3 dwc3 sprd_dma sprd_wdt ums512 thermal systimer walt pwm backlight fbcon drm_fb; do
+            n=$(grep -ci "$kw" out/System.map || true)
+            echo "  符号计数 %-12s = %s" "$kw" "$n"
+          done
+          # 注: v21 曾在这里断言 walt_cpufreq_this_cpu_can_update 必须是已定义符号,
+          # v25 把 UNISOC_SCHEDUTIL_GOV/SCHED_WALT 全部撤回后该断言必然失败, 已删除。
+          # cpufreq 用主线 schedutil(CONFIG_CPU_FREQ_GOV_SCHEDUTIL=y, 本来就内建)。
+          echo "--- trusty 符号 ---"
+          grep -i trusty out/System.map | head -12 || true
+          echo "--- musb / sprd usb 符号 ---"
+          grep -iE 'musb|ums512|sprd.*phy' out/System.map | head -12 || true
+          echo "--- backlight / pwm / fbcon 符号 ---"
+          grep -iE 'backlight|pwm_sprd|sprd_pwm|fbcon|drm_fbdev' out/System.map | head -14 || true
+
+      - name: ccache-stats
+        if: always()
+        run: ccache --show-stats || true
+
+      - name: compress
+        run: |
+          cd linux/out/arch/arm64/boot
+          gzip -9 -k -f Image && ls -lh Image.gz
+
+      - name: upload
+        # Actions 产物配额是满的(6-12 小时才重算), 这里降级成 best-effort,
+        # 真正发货走下面的 publish-release。
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud710-5.15-cbx2
+          path: |
+            linux/out/arch/arm64/boot/Image
+            linux/out/arch/arm64/boot/Image.gz
+            linux/out/arch/arm64/boot/dts/sprd/ud710-2h10.dtb
+            linux/out/arch/arm64/boot/dts/sprd/ud710-2h10-overlay.dtbo
+            linux/out/System.map
+          retention-days: 1
+
+      # v37: Release asset 走另一套配额, 不受 Actions 产物配额限制。
+      # 路径一律用 $GITHUB_WORKSPACE 拼绝对路径: 之前写 '../../System.map' 少了一级
+      # (从 linux/out/arch/arm64/boot 到 linux/out 是 ../../../), set -e 下
+      # ls 失败直接把整个 step 干掉, 白丢一轮 35 分钟。
+      - name: publish-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -e
+          ROOT="$GITHUB_WORKSPACE"
+          BOOT="$ROOT/linux/out/arch/arm64/boot"
+          TAG="kbuild-$(echo "$GITHUB_SHA" | cut -c1-12)"
+          PROFILE=$(tr -d ' \t\r\n' < "$ROOT/.github/kernel/diag_profile" 2>/dev/null || echo unknown)
+          [ -n "$PROFILE" ] || PROFILE=unknown
+          IMG="$BOOT/Image"
+          MAP="$ROOT/linux/out/System.map"
+          for f in "$IMG" "$MAP"; do
+            [ -f "$f" ] || { echo "!! missing artifact: $f"; exit 1; }
+            echo "  have $(stat -c%s "$f") bytes  $f"
+          done
+          # 只发 Image 和 System.map: dtb/dtbo 我们一直用原厂的, Image.gz 用不上。
+          # 资产越少, 撞上 GitHub 瞬时 5xx 的概率越低 —— 上一轮就是上传 .dtbo 时
+          # 拿到 HTTP 500, gh 把整个 release 回滚, 30 分钟编译白跑。
+          upload() {
+            for try in 1 2 3 4 5; do
+              if gh release upload "$TAG" "$1" --clobber; then return 0; fi
+              echo "  upload attempt $try failed, retry in $((try*5))s"
+              sleep $((try*5))
+            done
+            return 1
+          }
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TAG" \
+              --notes "UD710 5.15.178 kernel build, profile=$PROFILE, sha=$GITHUB_SHA"
+          fi
+          # Image 是唯一不可替代的产物, 失败就整体失败; System.map 失败只告警。
+          upload "$IMG" || { echo "!! Image upload failed after retries"; exit 1; }
+          upload "$MAP" || echo "!! System.map upload failed (non-fatal, v37 那份可用)"
+          echo "OK(publish): $TAG"
+          gh release view "$TAG" --json tagName,assets \
+            --jq '.assets[] | "  asset \(.name) \(.size) bytes"' || true
+
+
+
+
+
+
+
+
+
+

@@ -1,0 +1,6 @@
+ID=minisys
+NAME=UD710 minimal system (non-Android)
+VERSION=1
+BUILD=2026-11-27
+NOTE=Found by the thin boot ramdisk; do not delete, it is how the system
+NOTE=partition is identified at boot.

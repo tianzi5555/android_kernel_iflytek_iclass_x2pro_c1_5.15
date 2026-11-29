@@ -1,0 +1,82 @@
+#!/bin/sh
+# UD710 thin boot init (ramdisk, PID 1 stage 1).
+#
+# Its ONLY job: find the system partition that carries our marker
+# (/etc/minisys-release), mount it read-write and switch_root into the real
+# minimal system that lives there.  No Android, no init.rc, no HALs.
+#
+# IMPORTANT: this ramdisk ships *only* /init + busybox + the musl loader,
+# i.e. there are no /bin/mount or /sbin/switch_root symlinks.  Every applet
+# is therefore invoked through busybox explicitly -- do not "simplify" the
+# $BB calls back into bare command names, it will fail with "not found".
+#
+# The system partition is found by MARKER, not by partition number, so a
+# different GPT layout or a renumbered partition never breaks the boot.
+
+BB=/bin/busybox
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+export PATH
+
+echo
+echo "=================================================================="
+echo " MINISYS boot stage 1: locating the system partition"
+echo "=================================================================="
+
+$BB mkdir -p /proc /sys /dev /sysroot 2>/dev/null
+if [ ! -r /proc/mounts ]; then
+	$BB mount -t proc proc /proc 2>/dev/null || echo " !! /proc mount failed"
+fi
+# already-mounted is not an error (a rescue boot can inherit them)
+ensure() {	# ensure <fstype> <target>
+	$BB grep -q " $2 " /proc/mounts 2>/dev/null && return 0
+	$BB mount -t "$1" "$1" "$2" 2>/dev/null && return 0
+	echo " !! $2 ($1) mount failed"
+	return 1
+}
+ensure sysfs    /sys
+ensure devtmpfs /dev
+
+# devtmpfs may still be populating the eMMC nodes; give it a moment
+i=0
+while [ $i -lt 40 ]; do
+	[ -b /dev/mmcblk0 ] && break
+	$BB ls /dev/mmcblk0p* >/dev/null 2>&1 && break
+	$BB ls /dev/vda* /dev/sda* >/dev/null 2>&1 && break
+	$BB sleep 0.1
+	i=$((i + 1))
+done
+
+echo " block devices:"
+for d in /dev/mmcblk0 /dev/mmcblk0p* /dev/vda /dev/vda* /dev/sda /dev/sda* /dev/nvme0n1 /dev/nvme0n1p*; do
+	[ -b "$d" ] && echo "   $d"
+done
+
+ROOT_DEV=""
+for dev in /dev/vda /dev/vda[0-9]* /dev/sda /dev/sda[0-9]* \
+           /dev/mmcblk0 /dev/mmcblk0p* /dev/nvme0n1 /dev/nvme0n1p*; do
+	[ -b "$dev" ] || continue
+	$BB mount -o rw "$dev" /sysroot 2>/dev/null || continue
+	if [ -f /sysroot/etc/minisys-release ]; then
+		ROOT_DEV="$dev"
+		break
+	fi
+	$BB umount /sysroot 2>/dev/null
+done
+
+if [ -z "$ROOT_DEV" ]; then
+	echo " !! system partition not found (no /etc/minisys-release anywhere)"
+	echo " !! dropping to a rescue shell on the console"
+	exec $BB sh -i
+fi
+
+echo " MINISYS: root filesystem is $ROOT_DEV"
+$BB cat /sysroot/etc/minisys-release 2>/dev/null
+
+# hand the pseudo filesystems over to the new root, then become the real init
+$BB mkdir -p /sysroot/proc /sysroot/sys /sysroot/dev 2>/dev/null
+$BB mount -o move /proc /sysroot/proc 2>/dev/null
+$BB mount -o move /sys  /sysroot/sys  2>/dev/null
+$BB mount -o move /dev  /sysroot/dev  2>/dev/null
+
+echo " MINISYS: switching root to $ROOT_DEV"
+exec $BB switch_root /sysroot /sbin/minisys-init

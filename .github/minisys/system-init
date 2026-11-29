@@ -1,0 +1,75 @@
+#!/bin/sh
+# UD710 minimal system init -- NOT Android.
+#
+# This runs as PID 1 after the thin ramdisk found the system partition and
+# switch_root()ed into it.  The stock U-Boot -> BL31 -> Linux 5.15 chain is
+# reused verbatim; everything above the kernel is ours.
+#
+# Nothing Android-specific exists here (no AVB, no dm-verity, no SELinux
+# policy, no KeyStore, no system_server), so none of the handshakes that
+# blocked Android can block this.
+
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+export PATH
+HOME=/root
+export HOME
+
+# /proc /sys /dev were moved here by the boot stage, but be defensive
+mkdir -p /proc /sys /dev /tmp /run /dev/pts /dev/shm /root 2>/dev/null
+mountpoint -q /proc || mount -t proc     proc     /proc 2>/dev/null
+mountpoint -q /sys  || mount -t sysfs    sysfs    /sys  2>/dev/null
+mountpoint -q /dev  || mount -t devtmpfs devtmpfs /dev  2>/dev/null
+mount -t devpts devpts /dev/pts 2>/dev/null
+
+printf '\n'
+printf '==================================================================\n'
+printf ' MINISYS: system is up  (our PID 1, no Android userspace)\n'
+printf '==================================================================\n'
+printf ' kernel : %s\n' "$(cat /proc/version 2>/dev/null)"
+printf ' cmdline: %s\n' "$(cat /proc/cmdline 2>/dev/null)"
+[ -r /proc/device-tree/model ] && printf ' model  : %s\n' "$(tr -d '\0' < /proc/device-tree/model)"
+printf ' rootfs : %s  (release: %s)\n' \
+	"$(awk '$2=="/"{print $1}' /proc/mounts 2>/dev/null)" \
+	"$(cat /etc/minisys-release 2>/dev/null | head -1)"
+
+report() {
+	avail=$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo 2>/dev/null)
+	total=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo 2>/dev/null)
+	printf '\n-- MINISYS status ------------------------------------------------\n'
+	printf ' uptime %ss   load %s\n' \
+		"$(cut -d' ' -f1 /proc/uptime 2>/dev/null)" "$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)"
+	printf ' cpu   : online=%s present=%s cores=%s\n' \
+		"$(cat /sys/devices/system/cpu/online  2>/dev/null)" \
+		"$(cat /sys/devices/system/cpu/present 2>/dev/null)" \
+		"$(grep -c '^processor' /proc/cpuinfo 2>/dev/null)"
+	for c in /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq; do
+		[ -r "$c" ] || continue
+		printf ' freq  : %s = %s MHz\n' \
+			"$(echo "$c" | cut -d/ -f6)" "$(( $(cat "$c") / 1000 ))"
+	done
+	printf ' mem   : %s MB used of %s MB (avail %s MB)\n' \
+		"$(( total - avail ))" "$total" "$avail"
+	tz=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)
+	bat=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)
+	[ -n "$tz$bat" ] && printf ' state : %s %s\n' \
+		"${tz:+${tz} millidegC}" "${bat:+${bat}% battery}"
+	printf '-----------------------------------------------------------------\n'
+}
+
+report
+
+# interactive shell on the UART console (kernel gave us /dev/console)
+if [ -c /dev/ttyS1 ]; then
+	(setsid sh -i </dev/ttyS1 >/dev/ttyS1 2>&1) &
+	printf ' MINISYS: interactive shell on /dev/ttyS1\n'
+elif [ -c /dev/ttyAMA0 ]; then
+	(setsid sh -i </dev/ttyAMA0 >/dev/ttyAMA0 2>&1) &
+	printf ' MINISYS: interactive shell on /dev/ttyAMA0\n'
+fi
+
+# PID 1 main loop: reap children + refresh the digest for passive captures
+while :; do
+	sleep 30 &
+	wait $!
+	report
+done

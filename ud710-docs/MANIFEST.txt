@@ -1,0 +1,52 @@
+# 交付清单 (SHA256)
+
+生成时间: 2026-11-29 15:25:58
+
+## 06_镜像产物
+iFLYTEK-LEAKiNG 天子 X2P UD710 5.15 boot (rollback).img     36700160 5d7db564fc549ee2f1186eb95442a6629f88c2bd59a12352fae42b42b7a85629
+iFLYTEK-LEAKiNG 天子 X2P UD710 5.15 boot.img               36700160 2bf66b23fc939f410980a6c221fafac6f56b9f381a2eb7e2e676d9815eefa69e
+iFLYTEK-LEAKiNG 天子 X2P UD710 5.15 misc.img                1048576 30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58
+iFLYTEK-LEAKiNG 天子 X2P UD710 5.15 miscdata.img            5242880 df306256a78218b54ff4c29b8ded11cfb1790acc905bccfdb57cdf253d9970eb
+iFLYTEK-LEAKiNG 天子 X2P UD710 5.15 system.img           3221225472 70df222194435975660e55b137749d57e2e704fee90244f229dd298030189689
+iFLYTEK-LEAKiNG 天子 X2P UD710 5.15 vbmeta.img              1048576 1bf204f2511c2ad0b1882ba84c726858203413a82abd877e54fc9634939c7601
+iFLYTEK-LEAKiNG 天子 X2P UD710 5.15 vendor (stock).img    576716800 3f21830414a4f2e7a6594f7c3e72a5e2baf3d76e9f8a89e4b397ba86a0165bb7
+iFLYTEK-LEAKiNG 天子 X2P UD710 5.15 vendor (sync-hotplug).img    576716800 94436225da1ea62ae0f22fe84bb07ad8f2c4ac7c675e854b17ffc3db239e58ce
+iFLYTEK-LEAKiNG 天子 X2P UD710 5.15 vendor.img            576716800 e8ee99aeda2f74158cd3060fbbab6d7b0d7804edf69844e012e6c7f59a07f5ba
+
+## 03_用户态二进制
+dpu.so                                                      68696 b9608f3b216837446208cf1fb41513e3bd409ff024691f30179506fa34dd21df
+drm_shim.c                                                  10952 6a4af24c04e788d3b28964ca8fecacd553009ead9c2cba4abdfe33e918a6d37e
+gralloc.so                                                 602632 6a6c71c5eace013316baaccd0079d5bbf63d5a77360a4da524ea73308ee20f21
+gsp.so                                                     134408 e193d41081f26b67f77d22b3090cbecbd18e81ead624259163075cd6ba61fab4
+hwc_stock.so                                               332912 beb15790289ae751694d76efe86e0bb0e4fb182a519899f0af8127ed4d686973
+hwc_v3s.so                                                  29336 61985a11f9ab312a21bf0be1278fd5e65abd3f7b6f749ef56287d4e3c5f9e0ae
+hwc_v61p.so                                                332912 3eb60eb35d44a00b1c0d798873f6f19900bdea66134041c1fc7728c981c795be
+hwc_v8s.so                                                  30176 99c4b842e15a13f442191a899bcaf4393708c9383a0a1a1c352329440468ec37
+hwcomposer_custom.c                                         68398 eb3d02db78fc899d52de102db07f0f0f5988a8c4dece265fd9ab1a37b20848d5
+patch4                                                       7416 5375c5e4c587ac1661e1e78ae5b4fa996d102dd0a43ea66f6dcbd959a258d820
+probe10s                                                     7800 46d47d4c51e7667e25c943be6530c23e3b6f928e87028b12fa29afb724cf2be5
+probe11s                                                     7952 278a9ca203d4e6cf586040b191814558c81a7b677a479cd6fae67f5d396f93de
+probe12s                                                     7344 2ca37dd38468a5f878754c56dfbb46ed659f04646ddf69d21e3e0b57aa5c2544
+probe13s                                                     6952 682ba448f5c1da0c4db94d08287dbc49681473b639c23ecf988d71fcdd18301e
+probe9s                                                      8056 b0cea653cdee8a01fa3af9571196845c2b6e3e5ada5c4ae2660d7083e48b11c6
+ud710_drm.c                                                 12955 1f0ff469bc479e5782d70794ea8e46d2c42780f3e97cd2bbeae833ab7ed37e2c
+ud710_drm.h                                                  1161 b382866a33b161a4b57f86ccf7772161670549cf3f9567afc1edfdd6c0b405ab
+ud710_hold                                                   8960 fa758fb628de31d407ab1389a119a283eb926bca828aabded02b59c58de990b9
+ud710_hold.c                                                 5319 2b35fef69232b68bfa520ef35d3b10194f7230184aaa099bb2ccd2c2ce28c399
+ud710_probe6                                                 8960 1e5a109b8dbb2c2eb783c7aed54611eaafb8abe7b5ba290dd786500b5827a2bc
+ud710_probe6.c                                               5175 3e7a5f57ef48b29c4bd237fe9ea7d80279896cee1551781a23f064f2d6cf8e9f
+
+## 04_U-Boot二进制
+sign_uboot_dhtb.py                                          15095 28886d5c211c96ad39c1e1067ab228ce941e1a1a398e29485521920f14be8c6a
+uboot.img                                                 1048576 ae8d9b97c722bc8bc7f2c8f7cd4def08215ee6ac860dacea60d5f8c0bb48f6e7
+uboot_tianzi_anim_signed.img                              1048576 8d02e2d0c6fd20cfc87316dd54427584413dd01e2efe8c0f78644d42b34b3b1e
+uboot_window.md                                              9609 5527404cef99d655d5d0eb0a358ce31aaa8e33b8419cfbe66ad4ff90e63a33e0
+
+## 02_DTB源码
+dtb_factory.img                                           8388608 43a35ca6b8174fae4b0d792f63585b4a913dc4e423bae68a5f63a7019a124f86
+dtb_v23.bin                                               8388608 adba888f44c5d78f662fcf58a1dfbfe2f8bc71a96ae682f4d477f994af1ce403
+lcd_tv105wum_mipi_hd.dtsi                                    6738 534ddd3b14c3a54f5febc47ca3cfda9c29d2060f6ebfa63cbd3e9a83e583c211
+
+## 05_源码与编译流
+upstream-repo-README.md                                      3108 2dc5948fe5fc30e1f4898190c310914ee55b35322fe3a37adc65d444be895746
+
